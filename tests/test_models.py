@@ -1509,3 +1509,444 @@ class TestFailingResourceStatus:
         )
         resource = parse_flux_resource(raw, "Kustomization", "Deployments")
         assert resource.ready_status == "suspended"
+
+
+# ---------------------------------------------------------------------------
+# Automation kinds (image.toolkit.fluxcd.io/v1, notification.toolkit.fluxcd.io/v1)
+# Fixtures follow the Flux v2.10.2 CRDs.
+# ---------------------------------------------------------------------------
+
+_READY = {
+    "type": "Ready",
+    "status": "True",
+    "reason": "Succeeded",
+    "message": "ok",
+    "lastTransitionTime": "2026-12-20T10:00:00Z",
+}
+
+
+def _raw(name, spec=None, status=None, namespace="flux-system", annotations=None):
+    metadata = {"name": name, "namespace": namespace}
+    if annotations is not None:
+        metadata["annotations"] = annotations
+    return {"metadata": metadata, "spec": spec or {}, "status": status or {}}
+
+
+class TestImageRepository:
+    def test_full(self):
+        raw = _raw(
+            "podinfo",
+            spec={"image": "ghcr.io/stefanprodan/podinfo", "interval": "5m", "provider": "generic"},
+            status={
+                "canonicalImageName": "ghcr.io/stefanprodan/podinfo",
+                "lastScanResult": {
+                    "tagCount": 42,
+                    "scanTime": "2026-12-20T10:00:00Z",
+                    "latestTags": ["6.5.4", "6.5.3"],
+                    "revision": "sha256:abc",
+                },
+                "observedGeneration": 3,
+                "conditions": [_READY],
+            },
+        )
+        r = parse_flux_resource(raw, "ImageRepository", "Automation")
+        assert r.ready_status == "ready"
+        assert r.category == "Automation"
+        assert r.extra_attributes["image"] == "ghcr.io/stefanprodan/podinfo"
+        assert r.extra_attributes["canonical_image_name"] == "ghcr.io/stefanprodan/podinfo"
+        assert r.extra_attributes["latest_tags"] == ["6.5.4", "6.5.3"]
+        assert r.diagnostic_attributes == {
+            "interval": "5m",
+            "tag_count": 42,
+            "last_scan_time": "2026-12-20T10:00:00Z",
+        }
+        assert r.extra_attributes["summary"] == "podinfo: 42 tags from ghcr.io/stefanprodan/podinfo"
+
+    def test_before_first_scan(self):
+        r = parse_flux_resource(_raw("podinfo", spec={"image": "nginx"}), "ImageRepository")
+        assert r.ready_status == "unknown"
+        assert r.extra_attributes["provider"] == "generic"
+        assert r.extra_attributes["latest_tags"] is None
+        assert r.diagnostic_attributes["tag_count"] is None
+        assert r.extra_attributes["summary"] == "podinfo from nginx"
+
+    def test_suspended(self):
+        r = parse_flux_resource(_raw("p", spec={"suspend": True}), "ImageRepository")
+        assert r.ready_status == "suspended"
+
+
+class TestImagePolicy:
+    def test_semver_with_latest_and_previous(self):
+        raw = _raw(
+            "podinfo",
+            spec={
+                "imageRepositoryRef": {"name": "podinfo"},
+                "policy": {"semver": {"range": ">=6.0.0"}},
+            },
+            status={
+                "latestRef": {"name": "ghcr.io/stefanprodan/podinfo", "tag": "6.5.4"},
+                "observedPreviousRef": {"name": "ghcr.io/stefanprodan/podinfo", "tag": "6.5.3"},
+                "conditions": [_READY],
+            },
+        )
+        r = parse_flux_resource(raw, "ImagePolicy", "Automation")
+        a = r.extra_attributes
+        assert a["latest_image"] == "ghcr.io/stefanprodan/podinfo:6.5.4"
+        assert a["latest_tag"] == "6.5.4"
+        assert a["previous_tag"] == "6.5.3"
+        assert a["policy"] == "semver >=6.0.0"
+        assert a["image_repository"] == "ImageRepository/podinfo"
+        assert a["source_ref_kind"] == "ImageRepository"
+        assert a["source_ref_name"] == "podinfo"
+        assert a["source_ref_namespace"] == ""
+        assert r.diagnostic_attributes == {"latest_tag": "6.5.4"}
+        assert a["summary"] == "podinfo → 6.5.4"
+
+    def test_digest_and_cross_namespace_repository(self):
+        raw = _raw(
+            "app",
+            spec={
+                "imageRepositoryRef": {"name": "app", "namespace": "images"},
+                "policy": {"numerical": {"order": "desc"}},
+                "digestReflectionPolicy": "Always",
+            },
+            status={"latestRef": {"name": "reg/app", "tag": "42", "digest": "sha256:abc"}},
+        )
+        a = parse_flux_resource(raw, "ImagePolicy").extra_attributes
+        assert a["latest_image"] == "reg/app:42@sha256:abc"
+        assert a["policy"] == "numerical desc"
+        assert a["image_repository"] == "ImageRepository/images/app"
+        assert a["source_ref_namespace"] == "images"
+
+    def test_alphabetical_defaults_to_asc(self):
+        raw = _raw("a", spec={"policy": {"alphabetical": {}}})
+        assert parse_flux_resource(raw, "ImagePolicy").extra_attributes["policy"] == "alphabetical asc"
+
+    def test_no_result_yet(self):
+        a = parse_flux_resource(_raw("app"), "ImagePolicy").extra_attributes
+        assert a["latest_image"] == ""
+        assert a["latest_tag"] == ""
+        assert a["source_ref_kind"] == ""
+        assert a["summary"] == "app"
+
+
+class TestImageUpdateAutomation:
+    def test_push_branch(self):
+        raw = _raw(
+            "apps",
+            spec={
+                "interval": "30m",
+                "sourceRef": {"kind": "GitRepository", "name": "fleet"},
+                "git": {
+                    "checkout": {"ref": {"branch": "main"}},
+                    "push": {"branch": "image-updates"},
+                    "commit": {"author": {"email": "flux@example.com"}},
+                },
+                "update": {"path": "./clusters/prod", "strategy": "Setters"},
+            },
+            status={
+                "lastAutomationRunTime": "2026-12-20T10:00:00Z",
+                "lastPushCommit": "0123456789abcdef",
+                "lastPushTime": "2026-12-20T09:00:00Z",
+                "conditions": [_READY],
+            },
+        )
+        r = parse_flux_resource(raw, "ImageUpdateAutomation", "Automation")
+        a = r.extra_attributes
+        assert a["source"] == "GitRepository/fleet"
+        assert a["source_ref_kind"] == "GitRepository"
+        assert a["source_ref_name"] == "fleet"
+        assert a["checkout_branch"] == "main"
+        assert a["push_branch"] == "image-updates"
+        assert a["push_refspec"] == ""
+        assert a["update_path"] == "./clusters/prod"
+        assert r.diagnostic_attributes == {
+            "interval": "30m",
+            "last_automation_run_time": "2026-12-20T10:00:00Z",
+            "last_push_commit": "0123456789abcdef",
+            "last_push_time": "2026-12-20T09:00:00Z",
+        }
+        assert a["summary"] == "apps pushes to image-updates from GitRepository/fleet"
+
+    def test_source_kind_defaults_to_git_repository(self):
+        raw = _raw("apps", spec={"sourceRef": {"name": "fleet", "namespace": "flux-system"}})
+        a = parse_flux_resource(raw, "ImageUpdateAutomation").extra_attributes
+        assert a["source_ref_kind"] == "GitRepository"
+        assert a["source"] == "GitRepository/flux-system/fleet"
+
+    def test_inherited_checkout_names_no_branch(self):
+        """No checkout or push branch: the GitRepository's ref is used, unknown here."""
+        raw = _raw("apps", spec={"sourceRef": {"kind": "GitRepository", "name": "fleet"}, "git": {}})
+        a = parse_flux_resource(raw, "ImageUpdateAutomation").extra_attributes
+        assert a["checkout_branch"] == ""
+        assert a["push_branch"] == ""
+        assert a["summary"] == "apps from GitRepository/fleet"
+
+    def test_checkout_branch_is_the_push_target_without_push_settings(self):
+        raw = _raw(
+            "apps",
+            spec={
+                "sourceRef": {"kind": "GitRepository", "name": "fleet"},
+                "git": {"checkout": {"ref": {"branch": "main"}}},
+            },
+        )
+        a = parse_flux_resource(raw, "ImageUpdateAutomation").extra_attributes
+        assert a["push_branch"] == ""
+        assert a["summary"] == "apps pushes to main from GitRepository/fleet"
+
+    def test_refspec_only_names_no_branch(self):
+        raw = _raw(
+            "apps",
+            spec={
+                "sourceRef": {"kind": "GitRepository", "name": "fleet"},
+                "git": {
+                    "checkout": {"ref": {"branch": "main"}},
+                    "push": {"refspec": "refs/heads/main:refs/heads/auto/main"},
+                },
+            },
+        )
+        a = parse_flux_resource(raw, "ImageUpdateAutomation").extra_attributes
+        assert a["push_refspec"] == "refs/heads/main:refs/heads/auto/main"
+        assert a["push_branch"] == ""
+        assert a["summary"] == "apps from GitRepository/fleet"
+
+
+class TestReceiver:
+    def test_full(self):
+        raw = _raw(
+            "github",
+            spec={
+                "type": "github",
+                "events": ["ping", "push"],
+                "interval": "10m",
+                "secretRef": {"name": "webhook-token"},
+                "resources": [
+                    {"kind": "GitRepository", "name": "fleet"},
+                    {"kind": "OCIRepository", "name": "app", "namespace": "apps"},
+                    {"kind": "Kustomization", "name": "*", "matchLabels": {"team": "a", "app": "x"}},
+                    {"kind": "HelmRelease", "name": "*", "namespace": "web", "matchLabels": {"tier": "fe"}},
+                ],
+            },
+            status={"webhookPath": "/hook/abc123", "conditions": [_READY]},
+        )
+        r = parse_flux_resource(raw, "Receiver", "Automation")
+        a = r.extra_attributes
+        assert a["receiver_type"] == "github"
+        assert a["events"] == ["ping", "push"]
+        assert a["resources"] == [
+            "GitRepository/fleet",
+            "OCIRepository/apps/app",
+            "Kustomization/* (app=x,team=a)",
+            "HelmRelease/web/* (tier=fe)",
+        ]
+        assert r.diagnostic_attributes == {"interval": "10m"}
+        assert a["summary"] == "github (github)"
+
+    def test_webhook_path_is_not_exposed(self):
+        raw = _raw("hook", spec={"type": "generic"}, status={"webhookPath": "/hook/secret"})
+        r = parse_flux_resource(raw, "Receiver")
+        everything = {**r.extra_attributes, **r.diagnostic_attributes}
+        assert "/hook/secret" not in repr(everything)
+
+    def test_empty(self):
+        a = parse_flux_resource(_raw("hook"), "Receiver").extra_attributes
+        assert a["events"] is None
+        assert a["resources"] is None
+        assert a["summary"] == "hook"
+
+
+# ---------------------------------------------------------------------------
+# FluxReport (fluxcd.controlplane.io/v1, Flux Operator v0.65.0)
+# ---------------------------------------------------------------------------
+
+_COMPONENTS = [
+    {"name": "source-controller", "image": "ghcr.io/fluxcd/source-controller:v1.7.0", "ready": True, "status": "Current Deployment is available."},
+    {"name": "kustomize-controller", "image": "ghcr.io/fluxcd/kustomize-controller:v1.7.0", "ready": True, "status": "Current Deployment is available."},
+]
+
+
+def _report_spec(**overrides):
+    spec = {
+        "distribution": {"version": "v2.10.2", "status": "Installed", "managedBy": "flux-operator", "entitlement": "Unknown"},
+        "components": [dict(c) for c in _COMPONENTS],
+        "reconcilers": [
+            {"apiVersion": "kustomize.toolkit.fluxcd.io/v1", "kind": "Kustomization", "stats": {"running": 5, "failing": 0, "suspended": 1}},
+            {"apiVersion": "helm.toolkit.fluxcd.io/v2", "kind": "HelmRelease", "stats": {"running": 3, "failing": 0, "suspended": 0}},
+        ],
+        "sync": {"id": "kustomization/flux-system", "path": "clusters/prod", "ready": True, "source": "https://github.com/org/fleet.git", "status": "Applied revision: main@sha1:abc"},
+        "cluster": {"serverVersion": "v1.34.1", "platform": "linux/amd64", "nodes": 3},
+        "operator": {"apiVersion": "fluxcd.controlplane.io/v1", "version": "v0.65.0", "platform": "linux/amd64"},
+    }
+    spec.update(overrides)
+    return spec
+
+
+def _report(spec=None, conditions=None, annotations=None):
+    raw = _raw(
+        "flux",
+        spec=spec if spec is not None else _report_spec(),
+        status={"conditions": [{**_READY, "message": "Reporting finished in 120ms"}] if conditions is None else conditions},
+        annotations=annotations,
+    )
+    return parse_flux_resource(raw, "FluxReport", "Controllers")
+
+
+class TestFluxReportAttributes:
+    def test_attributes(self):
+        r = _report()
+        a = r.extra_attributes
+        assert a["distribution_version"] == "v2.10.2"
+        assert a["distribution_status"] == "Installed"
+        assert a["managed_by"] == "flux-operator"
+        assert a["operator_version"] == "v0.65.0"
+        assert a["kubernetes_version"] == "v1.34.1"
+        assert a["cluster_platform"] == "linux/amd64"
+        assert a["cluster_nodes"] == 3
+        assert a["components_ready"] == "2/2"
+        assert a["components_not_ready"] is None
+        assert a["failing_resources"] == 0
+        assert a["failing_kinds"] is None
+        assert a["suspended_resources"] == 1
+        assert a["sync_id"] == "kustomization/flux-system"
+        assert a["sync_source"] == "https://github.com/org/fleet.git"
+        assert a["sync_path"] == "clusters/prod"
+        assert a["sync_ready"] is True
+        assert r.diagnostic_attributes == {
+            "distribution_version": "v2.10.2",
+            "operator_version": "v0.65.0",
+            "kubernetes_version": "v1.34.1",
+            "failing_resources": 0,
+        }
+        assert a["summary"] == "Flux v2.10.2: 2/2 components ready"
+
+    def test_no_sync_configured(self):
+        r = _report(_report_spec(sync=None))
+        assert r.extra_attributes["sync_ready"] is None
+        assert r.extra_attributes["sync_id"] == ""
+        assert r.ready_status == "ready"
+
+
+class TestFluxReportState:
+    def test_healthy_is_ready_with_the_report_message(self):
+        r = _report()
+        assert r.ready_status == "ready"
+        assert r.reason == "Succeeded"
+        assert r.message == "Reporting finished in 120ms"
+        assert r.suspend is False
+
+    def test_component_not_ready(self):
+        components = [dict(c) for c in _COMPONENTS]
+        components[1]["ready"] = False
+        r = _report(_report_spec(components=components))
+        assert r.ready_status == "not_ready"
+        assert r.reason == "ComponentsNotReady"
+        assert r.message == "Components not ready: kustomize-controller"
+        assert r.extra_attributes["components_ready"] == "1/2"
+        assert r.extra_attributes["components_not_ready"] == ["kustomize-controller"]
+
+    def test_sync_not_ready(self):
+        sync = dict(_report_spec()["sync"], ready=False, status="kustomize build failed")
+        r = _report(_report_spec(sync=sync))
+        assert r.ready_status == "not_ready"
+        assert r.reason == "SyncNotReady"
+        assert r.message == "Sync kustomization/flux-system not ready: kustomize build failed"
+
+    def test_component_and_sync_problems_both_in_message(self):
+        components = [dict(c) for c in _COMPONENTS]
+        components[0]["ready"] = False
+        sync = dict(_report_spec()["sync"], ready=False, status="")
+        r = _report(_report_spec(components=components, sync=sync))
+        assert r.reason == "ComponentsNotReady"
+        assert r.message == (
+            "Components not ready: source-controller; "
+            "Sync kustomization/flux-system not ready"
+        )
+
+    def test_failing_resources_are_degraded(self):
+        spec = _report_spec()
+        spec["reconcilers"][0]["stats"]["failing"] = 2
+        spec["reconcilers"][1]["stats"]["failing"] = 1
+        r = _report(spec)
+        assert r.ready_status == "degraded"
+        assert r.reason == "FailingResources"
+        assert r.message == "3 failing resources (Kustomization: 2, HelmRelease: 1)"
+        assert r.extra_attributes["failing_kinds"] == ["Kustomization: 2", "HelmRelease: 1"]
+        assert r.diagnostic_attributes["failing_resources"] == 3
+        assert r.extra_attributes["summary"] == "Flux v2.10.2: 2/2 components ready, 3 failing"
+
+    def test_broken_flux_wins_over_failing_resources(self):
+        spec = _report_spec()
+        spec["reconcilers"][0]["stats"]["failing"] = 2
+        spec["components"][0]["ready"] = False
+        assert _report(spec).ready_status == "not_ready"
+
+    def test_not_installed(self):
+        spec = _report_spec(
+            distribution={"status": "Not Installed", "entitlement": "Unknown"},
+            components=[],
+            reconcilers=[],
+            sync=None,
+        )
+        r = _report(spec)
+        assert r.ready_status == "not_ready"
+        assert r.reason == "DistributionNotInstalled"
+
+    def test_distribution_unknown_is_incomplete(self):
+        r = _report(_report_spec(distribution={"status": "Unknown"}))
+        assert r.ready_status == "unknown"
+        assert r.reason == "ReportIncomplete"
+        assert "distribution" in r.message
+
+    def test_missing_sections_are_incomplete(self):
+        r = _report(_report_spec(components=[], reconcilers=None))
+        assert r.ready_status == "unknown"
+        assert r.reason == "ReportIncomplete"
+        assert r.message == "The Flux Operator could not report: components, reconcilers"
+
+    def test_empty_report_is_incomplete(self):
+        r = _report(spec={})
+        assert r.ready_status == "unknown"
+        assert r.reason == "ReportIncomplete"
+
+    def test_ready_false_uses_the_common_rule(self):
+        r = _report(conditions=[{**_READY, "status": "False", "reason": "ReconciliationFailed", "message": "boom"}])
+        assert r.ready_status == "not_ready"
+        assert r.reason == "ReconciliationFailed"
+        assert r.message == "boom"
+
+    def test_ready_unknown_is_unknown(self):
+        r = _report(conditions=[{**_READY, "status": "Unknown", "reason": "Progressing"}])
+        assert r.ready_status == "unknown"
+
+    def test_no_conditions_yet_is_unknown(self):
+        r = _report(conditions=[])
+        assert r.ready_status == "unknown"
+        assert r.reason == ""
+
+    def test_sync_left_out_counts_as_no_sync(self):
+        """The operator writes a partial report without spec.sync when reading
+        the sync fails; that cannot be told apart from no sync, so the state
+        comes from the rest of the report."""
+        spec = _report_spec()
+        del spec["sync"]
+        spec["reconcilers"][0]["stats"]["failing"] = 1
+        r = _report(spec)
+        assert r.ready_status == "degraded"
+        assert r.extra_attributes["sync_ready"] is None
+
+    def test_disabled_report_is_suspended(self):
+        r = _report(annotations={"fluxcd.controlplane.io/reconcile": "disabled"})
+        assert r.ready_status == "suspended"
+        assert r.suspend is True
+
+    def test_other_reconcile_annotation_is_ignored(self):
+        r = _report(annotations={"fluxcd.controlplane.io/reconcile": "enabled"})
+        assert r.ready_status == "ready"
+        assert r.suspend is False
+
+    def test_bad_stats_values_count_as_zero(self):
+        spec = _report_spec()
+        spec["reconcilers"][0]["stats"] = {"failing": "x", "suspended": None}
+        r = _report(spec)
+        assert r.ready_status == "ready"
+        assert r.extra_attributes["failing_resources"] == 0

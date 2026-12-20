@@ -124,11 +124,13 @@ This creates a `ClusterRole` named `fluxcd-hass-reader` with `get`, `list`, and 
 - `artifactgenerators` (`source.extensions.fluxcd.io`)
 - `kustomizations` (`kustomize.toolkit.fluxcd.io`)
 - `helmreleases` (`helm.toolkit.fluxcd.io`)
-- `fluxinstances`, `resourcesets`, `resourcesetinputproviders` (`fluxcd.controlplane.io`)
+- `imagerepositories`, `imagepolicies`, `imageupdateautomations` (`image.toolkit.fluxcd.io`)
+- `receivers` (`notification.toolkit.fluxcd.io`)
+- `fluxinstances`, `resourcesets`, `resourcesetinputproviders`, `fluxreports` (`fluxcd.controlplane.io`)
 
-It also creates a `Role` named `fluxcd-hass-controllers-reader` in the `flux-system` namespace with `get` and `list` on `deployments` (`apps`). That is what **controller monitoring** (source-controller, kustomize-controller, etc.) reads, and it is limited to that one namespace. If you do not want controller entities, delete the `Role` and its `RoleBinding` from the manifest; the integration still starts without them.
+It also creates a `Role` named `fluxcd-hass-controllers-reader` in the `flux-system` namespace with `get` and `list` on `deployments` (`apps`). That is what **controller monitoring** (source-controller, kustomize-controller, flux-operator, etc.) reads, and it is limited to that one namespace. If you do not want controller entities, delete the `Role` and its `RoleBinding` from the manifest; the integration still starts without them.
 
-> **Upgrading from an older `rbac.yaml`?** Apply the new one. `ArtifactGenerator` moved to its own API group, and the Deployments rule is now included instead of being a manual step.
+> **Upgrading from an older `rbac.yaml`?** Apply the new one. It adds the image automation kinds, `Receiver` and `FluxReport`; `ArtifactGenerator` moved to its own API group; and the Deployments rule is now included instead of being a manual step.
 
 ### Step 4 — Add the integration in Home Assistant
 
@@ -154,8 +156,9 @@ You can add the integration more than once — for example one entry per namespa
 | *No kubeconfig file was found* | The error names the exact path it looked for, including what `~` or `$VARS` expanded to — check that against where you actually put the file. Otherwise copy the file to `/config/kubeconfig` and use that. |
 | `~/.kube/config` doesn't work, but `/config/kubeconfig` does | Expected on HA OS, Supervised, and Container — see [Where to put the kubeconfig file](#where-to-put-the-kubeconfig-file). `~` resolves inside the Home Assistant container itself, which none of the file-access add-ons can reach. `/config/kubeconfig` is the reliable path on every install type. |
 | *Failed to connect to the Kubernetes cluster* | The kubeconfig was found but the cluster could not be reached. Check the API server URL, the certificate, and that the credentials have not expired. |
+| No **Flux Report** device | The Flux Operator keeps its report in its own namespace (`flux-system` by default). It only shows up when the **Namespace** field is empty or set to that namespace, and, with a **Label Selector**, when the report carries those labels. |
 | No controller entities | Apply the current `rbac.yaml` — it includes the `flux-system` Deployments `Role` — and check the service account in its `RoleBinding` ([Step 3](#step-3--apply-the-kubernetes-rbac)). |
-| A resource type is missing | Turn on debug logging (below) and look for that type. *"CRD is not available on this cluster"* means it is not installed: it is skipped and checked again every 10 minutes (`ArtifactGenerator` needs the optional `source-watcher` component). A warning *"Failed to fetch … resources"* is usually missing permissions: re-apply the current `rbac.yaml`. A warning that the API versions *"could not be looked up"* means the cluster refused the version lookup; it is tried again on the next poll. If you set a **Namespace**, check that it exists. |
+| A resource type is missing | Turn on debug logging (below) and look for that type. *"CRD is not available on this cluster"* means it is not installed: it is skipped and checked again every 10 minutes (`ArtifactGenerator` needs the optional `source-watcher` component; `ImageRepository`, `ImagePolicy` and `ImageUpdateAutomation` need the optional image controllers; `FluxInstance`, `ResourceSet`, `ResourceSetInputProvider` and `FluxReport` need the Flux Operator). A warning *"Failed to fetch … resources"* is usually missing permissions: re-apply the current `rbac.yaml`. A warning that the API versions *"could not be looked up"* means the cluster refused the version lookup; it is tried again on the next poll. If you set a **Namespace**, check that it exists. |
 
 Enable debug logging to see which kubeconfig file was chosen and which resources were fetched:
 
@@ -172,8 +175,8 @@ logger:
 - **Async-first design** using `kubernetes-asyncio`
 - **DataUpdateCoordinator** for efficient polling
 - **Config flow** for easy UI-based setup
-- Monitors **12 FluxCD CRD resource types** across Sources and Deployments
-- **Controller monitoring** — monitors FluxCD controller Deployments (source-controller, kustomize-controller, helm-controller, notification-controller, image-reflector-controller, image-automation-controller, source-watcher)
+- Monitors **17 FluxCD CRD resource types** across Sources, Deployments, Automation and the Flux Operator's cluster report
+- **Controller monitoring** — monitors FluxCD controller Deployments (source-controller, kustomize-controller, helm-controller, notification-controller, image-reflector-controller, image-automation-controller, source-watcher, flux-operator)
 - **Follows the API version your cluster serves** — if a resource is not served at the version this integration expects, it asks the cluster which version to use
 - Supports **in-cluster** and **kubeconfig** authentication
 - **Namespace scoping** — monitor a single namespace or all namespaces
@@ -219,11 +222,23 @@ Each resource is first requested at the API version in the tables below. If the 
 | Kustomization | `kustomize.toolkit.fluxcd.io/v1` | Deployment reconcile status, last applied revision |
 | ResourceSet | `fluxcd.controlplane.io/v1` | Templated resource deployment |
 
+### Automation
+
+| Resource | API Group / Version | Purpose |
+|---|---|---|
+| ImagePolicy | `image.toolkit.fluxcd.io/v1` | Picks the latest image tag by a semver, numerical or alphabetical rule |
+| ImageRepository | `image.toolkit.fluxcd.io/v1` | Scans a container registry for tags |
+| ImageUpdateAutomation | `image.toolkit.fluxcd.io/v1` | Commits new image tags to Git and pushes them |
+| Receiver | `notification.toolkit.fluxcd.io/v1` | Webhook that tells Flux to reconcile now (GitHub, GitLab, generic, …) |
+
+The image kinds need the optional `image-reflector-controller` and `image-automation-controller` components. `Alert` and `Provider` are not included: they have no status in Flux, so there is nothing to report.
+
 ### Controllers
 
 | Resource | Source | Purpose |
 |---|---|---|
-| ControllerComponent | Kubernetes Deployment (`apps/v1`) | FluxCD controller Deployment health (source-controller, kustomize-controller, helm-controller, notification-controller, image-reflector-controller, image-automation-controller, source-watcher). Only the controllers installed in your cluster appear |
+| FluxReport | `fluxcd.controlplane.io/v1` | The Flux Operator's report on the whole Flux installation: version, controller health, cluster sync and failing resources. Needs the Flux Operator |
+| ControllerComponent | Kubernetes Deployment (`apps/v1`) | FluxCD controller Deployment health (source-controller, kustomize-controller, helm-controller, notification-controller, image-reflector-controller, image-automation-controller, source-watcher, flux-operator). Only the controllers installed in your cluster appear |
 
 ## Sensor States
 
@@ -233,7 +248,7 @@ Each FluxCD resource is represented as a sensor entity with one of these states:
 - `not_ready` — The resource has failed (`Ready` is `False`, or it is `Stalled`). This includes a failing resource that Flux keeps retrying
 - `progressing` — The resource is reconciling and has not failed (`Reconciling` is `True` while `Ready` is not yet known)
 - `suspended` — The resource is suspended (`spec.suspend: true`)
-- `degraded` — Some but not all controller replicas are available (ControllerComponent only)
+- `degraded` — Something works but not everything: some but not all controller replicas are available (ControllerComponent), or Flux is healthy but some of its resources are failing (FluxReport)
 - `unknown` — The resource status cannot be determined
 
 > **Changed:** earlier versions reported a failing resource as `progressing` for as long as Flux kept retrying it. It now reports `not_ready`, which is what `flux get` shows. If an automation waits for `progressing` to spot trouble, switch it to `not_ready`.
@@ -244,7 +259,7 @@ Each FluxCD resource has a primary **Status** sensor with state attributes, plus
 
 ### Common Attributes (all resource types — primary Status sensor)
 
-- `category` — Resource category (`sources`, `deployments`, `controllers`)
+- `category` — Resource category (`sources`, `deployments`, `automation`, `controllers`)
 - `kind` — Resource type (GitRepository, Kustomization, etc.)
 - `namespace` — Kubernetes namespace
 - `resource_name` — Resource name
@@ -401,9 +416,94 @@ Each FluxCD resource has a primary **Status** sensor with state attributes, plus
 - `exported_inputs` — Number of inputs it currently exports
 - `summary` — Human-readable summary
 
+### ImageRepository
+
+**Primary attributes:**
+- `image` — The image being scanned (`spec.image`)
+- `canonical_image_name` — The image name with registry and path filled in
+- `provider` — Registry authentication provider (`generic`, `aws`, `azure`, `gcp`)
+- `latest_tags` — A small sample of tags from the last scan
+- `summary` — Human-readable summary (e.g., `"podinfo: 42 tags from ghcr.io/stefanprodan/podinfo"`)
+
+**Diagnostic sensors:**
+- `Interval` — Scan interval
+- `Tag Count` — Number of tags found in the last scan
+- `Last Scan` — When the last scan ran
+
+### ImagePolicy
+
+**Primary attributes:**
+- `latest_image` — The image the policy picked, as `name:tag` (with `@digest` when digest reflection is on)
+- `latest_tag` — The tag the policy picked
+- `previous_tag` — The tag it picked before that
+- `policy` — The rule, e.g. `semver >=6.0.0`, `numerical desc`, `alphabetical asc`
+- `image_repository` — The ImageRepository it reads, e.g. `ImageRepository/podinfo`
+- `source_ref_kind` / `source_ref_name` / `source_ref_namespace` — That repository's reference details
+- `source_entity_id` / `source_device_id` — Resolved HA entity/device for the ImageRepository
+- `summary` — Human-readable summary (e.g., `"podinfo → 6.5.4"`)
+
+**Diagnostic sensors:**
+- `Latest Tag` — The tag the policy picked
+
+### ImageUpdateAutomation
+
+**Primary attributes:**
+- `source` — The Git source it commits to, e.g. `GitRepository/fleet`
+- `source_ref_kind` / `source_ref_name` / `source_ref_namespace` — That source's reference details
+- `source_entity_id` / `source_device_id` — Resolved HA entity/device for the GitRepository
+- `checkout_branch` — Branch set in `spec.git.checkout`; not set when the automation uses the GitRepository's own reference
+- `push_branch` — Branch set in `spec.git.push.branch`
+- `push_refspec` — Refspec set in `spec.git.push.refspec`
+- `update_path` — Folder whose manifests it updates
+- `summary` — Human-readable summary (e.g., `"apps pushes to main from GitRepository/fleet"`); it names a branch only when the automation's own settings say where it pushes
+
+**Diagnostic sensors:**
+- `Interval` — How often the automation runs
+- `Last Run` — When the automation last ran
+- `Last Push Commit` — Commit SHA of the last push
+- `Last Push Time` — When it last pushed
+
+### Receiver
+
+**Primary attributes:**
+- `receiver_type` — Webhook sender type (`github`, `gitlab`, `generic`, `generic-hmac`, …)
+- `events` — Event types it handles
+- `resources` — What it tells Flux to reconcile: `Kind/name`, `Kind/namespace/name`, or `Kind/namespace/* (key=value,…)` for a label selector
+- `summary` — Human-readable summary (e.g., `"github (github)"`)
+
+The webhook path (`status.webhookPath`) is not shown: it is made from the Receiver's secret token, and anyone who knows it can call the webhook. Look it up with `kubectl get receiver <name> -n <namespace>` when you need it.
+
+**Diagnostic sensors:**
+- `Interval` — How often the Receiver's secret is checked
+
+### FluxReport
+
+The Flux Operator writes one cluster-wide report, named `flux`, in its own namespace (`flux-system` by default). It covers the whole cluster, whatever **Namespace** or **Label Selector** the integration is set to, but it only appears when those settings include it: leave **Namespace** empty or set it to the operator's namespace.
+
+**Primary attributes:**
+- `distribution_version` — Installed Flux version (e.g., `v2.10.2`)
+- `distribution_status` — `Installed`, `Not Installed` or `Unknown`
+- `managed_by` — What installed Flux (e.g., `flux-operator`, `flux bootstrap`)
+- `operator_version` — Flux Operator version
+- `kubernetes_version` / `cluster_platform` / `cluster_nodes` — Kubernetes API server version, platform and node count
+- `components_ready` — Ready controllers out of all, e.g. `6/6`
+- `components_not_ready` — Names of the controllers that are not ready
+- `failing_resources` / `failing_kinds` — Number of failing Flux resources, and how many per kind (e.g., `Kustomization: 2`)
+- `suspended_resources` — Number of suspended Flux resources
+- `sync_id` / `sync_source` / `sync_path` / `sync_ready` / `sync_status` — The cluster sync set up by the FluxInstance (not set when there is none, or when the operator could not read it)
+- `summary` — Human-readable summary (e.g., `"Flux v2.10.2: 6/6 components ready, 2 failing"`)
+
+**Diagnostic sensors:**
+- `Flux Version` — Installed Flux version
+- `Operator Version` — Flux Operator version
+- `Kubernetes Version` — Kubernetes API server version
+- `Failing Resources` — Number of failing Flux resources
+
+See [Status Normalization](#status-normalization) for how the report's state is worked out.
+
 ### ControllerComponent
 
-FluxCD controller Deployments (e.g., source-controller, kustomize-controller) are monitored as `ControllerComponent` resources in the `controllers` category.
+FluxCD controller Deployments (e.g., source-controller, kustomize-controller, and flux-operator when the Flux Operator is installed in `flux-system`) are monitored as `ControllerComponent` resources in the `controllers` category.
 
 **Primary attributes:**
 - `desired_replicas` — Expected number of replicas
@@ -426,7 +526,8 @@ Resources carry a `category` attribute that is exposed as a sensor attribute:
 
 - **Sources** — Resources that define where configuration comes from (GitRepository, HelmRepository, HelmChart, Bucket, OCIRepository, ArtifactGenerator, ExternalArtifact, ResourceSetInputProvider)
 - **Deployments** — Resources that apply configuration to the cluster (FluxInstance, HelmRelease, Kustomization, ResourceSet)
-- **Controllers** — FluxCD controller Deployments (source-controller, kustomize-controller, helm-controller, notification-controller, image-reflector-controller, image-automation-controller, source-watcher)
+- **Automation** — Resources that react to new images or incoming webhooks (ImageRepository, ImagePolicy, ImageUpdateAutomation, Receiver)
+- **Controllers** — The Flux Operator's FluxReport and the FluxCD controller Deployments (source-controller, kustomize-controller, helm-controller, notification-controller, image-reflector-controller, image-automation-controller, source-watcher, flux-operator)
 
 ### Querying FluxCD Resources
 
@@ -439,10 +540,13 @@ The integration uses `kubernetes_asyncio.client.CustomObjectsApi` to explicitly 
 **Grouped fetch functions:**
 - `async_fetch_sources()` — Fetches all Source category resources
 - `async_fetch_deployments()` — Fetches all Deployment category resources
+- `async_fetch_automation()` — Fetches all Automation category resources
 
 **Per-resource-type fetch functions:**
 - `async_fetch_gitrepositories()`, `async_fetch_helmrepositories()`, `async_fetch_helmcharts()`, `async_fetch_buckets()`, `async_fetch_ocirepositories()`, `async_fetch_artifactgenerators()`, `async_fetch_externalartifacts()`, `async_fetch_resourcesetinputproviders()`
 - `async_fetch_kustomizations()`, `async_fetch_helmreleases()`, `async_fetch_fluxinstances()`, `async_fetch_resourcesets()`
+- `async_fetch_imagerepositories()`, `async_fetch_imagepolicies()`, `async_fetch_imageupdateautomations()`, `async_fetch_receivers()`
+- `async_fetch_fluxreports()`
 
 ### Entity Organization
 
@@ -456,6 +560,7 @@ Example device names:
 - `flux-system/my-repo (Git Repositories)`
 - `flux-system/my-app (Kustomizations)`
 - `flux-system/flux (Flux Instances)`
+- `flux-system/flux (Flux Reports)`
 - `flux-system/source-controller (Flux Controller)`
 
 ### Status Normalization
@@ -471,6 +576,20 @@ FluxCD resources store status in `status.conditions` as a list of condition obje
 7. Extracts kind-specific attributes from `.spec` and `.status`
 
 Flux sets `Ready` to `Unknown` while it works on a change, so `Ready: False` always means a failure — also while Flux retries it (`Reconciling: True` with reason `ProgressingWithRetry`).
+
+**FluxReport** follows its own rule. The Flux Operator marks the report `Ready` every time it finishes writing it, even when the report says Flux is broken, so the state comes from what the report says:
+
+1. The `fluxcd.controlplane.io/reconcile: disabled` annotation → `suspended` (the report has stopped updating)
+2. `Ready` is not `True` → the rule above
+3. Flux is not installed → `not_ready`
+4. The operator could not collect part of the report (distribution status `Unknown`, no components or no reconcilers listed) → `unknown`. The report only covers what the operator could read. One gap: when the operator fails to read the cluster sync, it leaves the sync out of the report, which looks the same as a cluster with no sync set up, so the state is worked out without it
+5. A controller is not ready, or the cluster sync is not ready → `not_ready`
+6. Some Flux resources are failing (`Ready: False`, not counting suspended ones or ones only waiting on a dependency) → `degraded`
+7. Otherwise → `ready`
+
+When the report's contents set the state, `reason` says why (`DistributionNotInstalled`, `ReportIncomplete`, `ComponentsNotReady`, `SyncNotReady`, `FailingResources`) and `message` gives the details.
+
+Relationship attributes (`source_entity_id`, `chart_entity_id`, …) are left out when the referenced resource is not tracked by the integration, for example because the **Namespace** or **Label Selector** setting leaves it out.
 
 For controller Deployments, status is derived from replica counts and the Deployment's `Available`/`Progressing` conditions.
 
@@ -616,7 +735,7 @@ entities:
 
 Monitor the health of the core Flux controllers in your cluster. Flux runs controllers such as `source-controller`, `kustomize-controller`, `helm-controller`, and `notification-controller` as Deployments in the `flux-system` namespace. Each one appears as a `Flux Controller` device in this integration.
 
-The `FluxInstance` entity (if you use the [flux-operator](https://github.com/controlplaneio-fluxcd/flux-operator)) exposes the overall Flux distribution version and last applied revision.
+The `FluxInstance` entity (if you use the [flux-operator](https://github.com/controlplaneio-fluxcd/flux-operator)) exposes the overall Flux distribution version and last applied revision. With the Flux Operator, the `flux-system/flux (Flux Reports)` device also sums up the whole installation in one sensor: `ready`, `degraded` when some Flux resources fail, `not_ready` when a controller or the cluster sync is down (see [Status Normalization](#status-normalization)).
 
 Use a **Markdown card** with Jinja2 templates to render a status table with color-coded icons:
 
@@ -729,7 +848,7 @@ entities:
 > ```bash
 > kubectl get deployments -n flux-system
 > ```
-> Optional components such as `image-reflector-controller`, `image-automation-controller` and `source-watcher` only appear when they are installed.
+> Optional components such as `image-reflector-controller`, `image-automation-controller`, `source-watcher` and `flux-operator` only appear when they are installed (`flux-operator` only when it runs in `flux-system`).
 
 ## Project Structure
 

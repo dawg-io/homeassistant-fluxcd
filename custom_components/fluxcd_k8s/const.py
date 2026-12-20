@@ -25,6 +25,7 @@ DEFAULT_NAMESPACE = ""  # empty means all namespaces
 CATEGORY_SOURCES = "Sources"
 CATEGORY_DEPLOYMENTS = "Deployments"
 CATEGORY_CONTROLLERS = "Controllers"
+CATEGORY_AUTOMATION = "Automation"
 
 # ---------------------------------------------------------------------------
 # FluxCD CRD definitions
@@ -147,6 +148,56 @@ FLUX_RESOURCESET = {
     "resource_type": "Resource Sets",
 }
 
+# Automation: image update automation (image.toolkit.fluxcd.io) and
+# incoming webhooks (notification.toolkit.fluxcd.io)
+FLUX_IMAGEREPOSITORY = {
+    "group": "image.toolkit.fluxcd.io",
+    "version": "v1",
+    "plural": "imagerepositories",
+    "kind": "ImageRepository",
+    "category": CATEGORY_AUTOMATION,
+    "resource_type": "Image Repositories",
+}
+
+FLUX_IMAGEPOLICY = {
+    "group": "image.toolkit.fluxcd.io",
+    "version": "v1",
+    "plural": "imagepolicies",
+    "kind": "ImagePolicy",
+    "category": CATEGORY_AUTOMATION,
+    "resource_type": "Image Policies",
+}
+
+FLUX_IMAGEUPDATEAUTOMATION = {
+    "group": "image.toolkit.fluxcd.io",
+    "version": "v1",
+    "plural": "imageupdateautomations",
+    "kind": "ImageUpdateAutomation",
+    "category": CATEGORY_AUTOMATION,
+    "resource_type": "Image Update Automations",
+}
+
+FLUX_RECEIVER = {
+    "group": "notification.toolkit.fluxcd.io",
+    "version": "v1",
+    "plural": "receivers",
+    "kind": "Receiver",
+    "category": CATEGORY_AUTOMATION,
+    "resource_type": "Receivers",
+}
+
+# Reports: the Flux Operator keeps one cluster-wide FluxReport (named "flux")
+# in its own namespace.  It reports on Flux itself, so it sits with the
+# controllers.
+FLUX_FLUXREPORT = {
+    "group": "fluxcd.controlplane.io",
+    "version": "v1",
+    "plural": "fluxreports",
+    "kind": "FluxReport",
+    "category": CATEGORY_CONTROLLERS,
+    "resource_type": "Flux Reports",
+}
+
 # Grouped lists
 FLUX_SOURCES = [
     FLUX_ARTIFACTGENERATOR,
@@ -166,8 +217,19 @@ FLUX_DEPLOYMENTS = [
     FLUX_RESOURCESET,
 ]
 
+FLUX_AUTOMATION = [
+    FLUX_IMAGEPOLICY,
+    FLUX_IMAGEREPOSITORY,
+    FLUX_IMAGEUPDATEAUTOMATION,
+    FLUX_RECEIVER,
+]
+
+FLUX_REPORTS = [
+    FLUX_FLUXREPORT,
+]
+
 # All resources
-FLUX_RESOURCES = FLUX_SOURCES + FLUX_DEPLOYMENTS
+FLUX_RESOURCES = FLUX_SOURCES + FLUX_DEPLOYMENTS + FLUX_AUTOMATION + FLUX_REPORTS
 
 # Sensor states
 STATE_READY = "ready"
@@ -192,11 +254,18 @@ FLUX_CONTROLLER_NAMES = [
     "image-reflector-controller",
     "image-automation-controller",
     "source-watcher",
+    # Flux Operator (optional); installed in flux-system by default
+    "flux-operator",
 ]
 
 # Flux Operator kinds have no spec.interval; the interval is set with this
 # annotation on the object.
 ANNOTATION_RECONCILE_EVERY = "fluxcd.controlplane.io/reconcileEvery"
+
+# Setting this Flux Operator annotation to "disabled" stops reconciliation
+# (for a FluxReport: the report stops being updated).
+ANNOTATION_RECONCILE = "fluxcd.controlplane.io/reconcile"
+RECONCILE_DISABLED = "disabled"
 
 # How long a resource kind confirmed as not installed is skipped before the
 # cluster is asked about it again.

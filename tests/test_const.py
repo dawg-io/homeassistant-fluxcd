@@ -95,8 +95,39 @@ class TestFluxCRDDefinitions:
         assert const.FLUX_RESOURCESET["kind"] == "ResourceSet"
         assert const.FLUX_RESOURCESET["category"] == const.CATEGORY_DEPLOYMENTS
 
+    def test_imagerepository_crd(self):
+        assert const.FLUX_IMAGEREPOSITORY["group"] == "image.toolkit.fluxcd.io"
+        assert const.FLUX_IMAGEREPOSITORY["version"] == "v1"
+        assert const.FLUX_IMAGEREPOSITORY["plural"] == "imagerepositories"
+        assert const.FLUX_IMAGEREPOSITORY["kind"] == "ImageRepository"
+
+    def test_imagepolicy_crd(self):
+        assert const.FLUX_IMAGEPOLICY["group"] == "image.toolkit.fluxcd.io"
+        assert const.FLUX_IMAGEPOLICY["version"] == "v1"
+        assert const.FLUX_IMAGEPOLICY["plural"] == "imagepolicies"
+        assert const.FLUX_IMAGEPOLICY["kind"] == "ImagePolicy"
+
+    def test_imageupdateautomation_crd(self):
+        crd = const.FLUX_IMAGEUPDATEAUTOMATION
+        assert crd["group"] == "image.toolkit.fluxcd.io"
+        assert crd["version"] == "v1"
+        assert crd["plural"] == "imageupdateautomations"
+        assert crd["kind"] == "ImageUpdateAutomation"
+
+    def test_receiver_crd(self):
+        assert const.FLUX_RECEIVER["group"] == "notification.toolkit.fluxcd.io"
+        assert const.FLUX_RECEIVER["version"] == "v1"
+        assert const.FLUX_RECEIVER["plural"] == "receivers"
+        assert const.FLUX_RECEIVER["kind"] == "Receiver"
+
+    def test_fluxreport_crd(self):
+        assert const.FLUX_FLUXREPORT["group"] == "fluxcd.controlplane.io"
+        assert const.FLUX_FLUXREPORT["version"] == "v1"
+        assert const.FLUX_FLUXREPORT["plural"] == "fluxreports"
+        assert const.FLUX_FLUXREPORT["kind"] == "FluxReport"
+
     def test_all_resources_list(self):
-        assert len(const.FLUX_RESOURCES) == 12
+        assert len(const.FLUX_RESOURCES) == 17
         kinds = [r["kind"] for r in const.FLUX_RESOURCES]
         assert "GitRepository" in kinds
         assert "Kustomization" in kinds
@@ -110,6 +141,11 @@ class TestFluxCRDDefinitions:
         assert "ResourceSetInputProvider" in kinds
         assert "FluxInstance" in kinds
         assert "ResourceSet" in kinds
+        assert "ImageRepository" in kinds
+        assert "ImagePolicy" in kinds
+        assert "ImageUpdateAutomation" in kinds
+        assert "Receiver" in kinds
+        assert "FluxReport" in kinds
 
     def test_sources_list(self):
         assert len(const.FLUX_SOURCES) == 8
@@ -121,8 +157,32 @@ class TestFluxCRDDefinitions:
         for crd in const.FLUX_DEPLOYMENTS:
             assert crd["category"] == const.CATEGORY_DEPLOYMENTS
 
-    def test_all_resources_equals_sources_plus_deployments(self):
-        assert const.FLUX_RESOURCES == const.FLUX_SOURCES + const.FLUX_DEPLOYMENTS
+    def test_automation_list(self):
+        kinds = {crd["kind"] for crd in const.FLUX_AUTOMATION}
+        assert kinds == {
+            "ImageRepository",
+            "ImagePolicy",
+            "ImageUpdateAutomation",
+            "Receiver",
+        }
+        for crd in const.FLUX_AUTOMATION:
+            assert crd["category"] == const.CATEGORY_AUTOMATION
+
+    def test_reports_list(self):
+        assert const.FLUX_REPORTS == [const.FLUX_FLUXREPORT]
+        assert const.FLUX_FLUXREPORT["category"] == const.CATEGORY_CONTROLLERS
+
+    def test_all_resources_is_every_group(self):
+        assert const.FLUX_RESOURCES == (
+            const.FLUX_SOURCES
+            + const.FLUX_DEPLOYMENTS
+            + const.FLUX_AUTOMATION
+            + const.FLUX_REPORTS
+        )
+
+    def test_kinds_are_unique(self):
+        kinds = [crd["kind"] for crd in const.FLUX_RESOURCES]
+        assert len(kinds) == len(set(kinds))
 
     def test_domain(self):
         assert const.DOMAIN == "fluxcd_k8s"
@@ -135,6 +195,7 @@ class TestFluxCRDDefinitions:
         assert const.CATEGORY_SOURCES == "Sources"
         assert const.CATEGORY_DEPLOYMENTS == "Deployments"
         assert const.CATEGORY_CONTROLLERS == "Controllers"
+        assert const.CATEGORY_AUTOMATION == "Automation"
 
     def test_state_degraded(self):
         assert const.STATE_DEGRADED == "degraded"
@@ -151,6 +212,7 @@ class TestFluxCRDDefinitions:
             "image-reflector-controller",
             "image-automation-controller",
             "source-watcher",
+            "flux-operator",
         }
         assert set(const.FLUX_CONTROLLER_NAMES) == expected
 
@@ -172,3 +234,11 @@ class TestFluxCRDDefinitions:
         assert const.FLUX_OCIREPOSITORY["resource_type"] == "OCI Repositories"
         assert const.FLUX_FLUXINSTANCE["resource_type"] == "Flux Instances"
         assert const.FLUX_RESOURCESET["resource_type"] == "Resource Sets"
+        assert const.FLUX_IMAGEREPOSITORY["resource_type"] == "Image Repositories"
+        assert const.FLUX_IMAGEPOLICY["resource_type"] == "Image Policies"
+        assert (
+            const.FLUX_IMAGEUPDATEAUTOMATION["resource_type"]
+            == "Image Update Automations"
+        )
+        assert const.FLUX_RECEIVER["resource_type"] == "Receivers"
+        assert const.FLUX_FLUXREPORT["resource_type"] == "Flux Reports"

@@ -3,7 +3,8 @@
 # This manifest grants read-only access to:
 #   - FluxCD custom resources in every namespace (ClusterRole + ClusterRoleBinding)
 #   - Deployments in the flux-system namespace only (Role + RoleBinding), which
-#     is what the controller entities (source-controller, ...) are read from
+#     is what the controller entities (source-controller, ..., flux-operator)
+#     are read from
 #
 # Before applying, set the service account Home Assistant authenticates as in
 # BOTH bindings below (the ClusterRoleBinding and the RoleBinding).
@@ -62,14 +63,38 @@ rules:
       - list
       - watch
 
-  # Flux Operator: FluxInstance, ResourceSet, ResourceSetInputProvider
-  # (fluxcd.controlplane.io)
+  # Automation: ImageRepository, ImagePolicy, ImageUpdateAutomation
+  # (image.toolkit.fluxcd.io)
+  - apiGroups:
+      - image.toolkit.fluxcd.io
+    resources:
+      - imagerepositories
+      - imagepolicies
+      - imageupdateautomations
+    verbs:
+      - get
+      - list
+      - watch
+
+  # Automation: Receiver (notification.toolkit.fluxcd.io)
+  - apiGroups:
+      - notification.toolkit.fluxcd.io
+    resources:
+      - receivers
+    verbs:
+      - get
+      - list
+      - watch
+
+  # Flux Operator: FluxInstance, ResourceSet, ResourceSetInputProvider,
+  # FluxReport (fluxcd.controlplane.io)
   - apiGroups:
       - fluxcd.controlplane.io
     resources:
       - fluxinstances
       - resourcesets
       - resourcesetinputproviders
+      - fluxreports
     verbs:
       - get
       - list

@@ -784,3 +784,129 @@ class TestAsyncInit:
         assert captured["user_agent_during_build"] == "OpenAPI-Generator/35.0.1/python"
         assert client_configuration.cert_file == "/tls.crt"
         assert client_configuration.key_file == "/tls.key"
+
+
+class TestNewKindFetchers:
+    """The new kinds are listed with the right group, version and plural."""
+
+    async def _listed(self, method_name: str) -> list[tuple[str, str, str]]:
+        flux_client = FluxKubernetesClient(hass=MagicMock(), access_mode="kubeconfig")
+        flux_client._api_client = object()
+        calls: list[tuple[str, str, str]] = []
+
+        async def _list(custom_api, group, version, plural, kind, category):
+            calls.append((group, version, plural))
+            return []
+
+        with (
+            patch.object(_api_module, "CustomObjectsApi", return_value=MagicMock()),
+            patch.object(flux_client, "_async_list_flux_resource", side_effect=_list),
+            patch.object(flux_client, "async_get_flux_controllers", new_callable=AsyncMock, return_value=[]),
+        ):
+            await getattr(flux_client, method_name)()
+        return calls
+
+    @pytest.mark.asyncio
+    async def test_single_kind_fetchers(self):
+        expected = {
+            "async_fetch_imagerepositories": ("image.toolkit.fluxcd.io", "v1", "imagerepositories"),
+            "async_fetch_imagepolicies": ("image.toolkit.fluxcd.io", "v1", "imagepolicies"),
+            "async_fetch_imageupdateautomations": ("image.toolkit.fluxcd.io", "v1", "imageupdateautomations"),
+            "async_fetch_receivers": ("notification.toolkit.fluxcd.io", "v1", "receivers"),
+            "async_fetch_fluxreports": ("fluxcd.controlplane.io", "v1", "fluxreports"),
+        }
+        for method, call in expected.items():
+            assert await self._listed(method) == [call], method
+
+    @pytest.mark.asyncio
+    async def test_automation_group_has_exactly_four_kinds(self):
+        plurals = {c[2] for c in await self._listed("async_fetch_automation")}
+        assert plurals == {"imagerepositories", "imagepolicies", "imageupdateautomations", "receivers"}
+
+    @pytest.mark.asyncio
+    async def test_existing_groups_keep_their_members(self):
+        sources = {c[2] for c in await self._listed("async_fetch_sources")}
+        assert sources == {
+            "artifactgenerators", "buckets", "externalartifacts", "gitrepositories",
+            "helmcharts", "helmrepositories", "ocirepositories", "resourcesetinputproviders",
+        }
+        deployments = {c[2] for c in await self._listed("async_fetch_deployments")}
+        assert deployments == {"fluxinstances", "helmreleases", "kustomizations", "resourcesets"}
+
+    @pytest.mark.asyncio
+    async def test_poll_includes_every_new_kind(self):
+        plurals = {c[2] for c in await self._listed("async_get_all_flux_resources")}
+        assert {
+            "imagerepositories", "imagepolicies", "imageupdateautomations",
+            "receivers", "fluxreports",
+        } <= plurals
+        assert len(plurals) == 17
+
+    @pytest.mark.asyncio
+    async def test_namespace_and_selector_apply_to_the_flux_report(self):
+        """FluxReport is listed like any kind: the configured namespace and
+        label selector decide whether it is found."""
+        flux_client = FluxKubernetesClient(
+            hass=MagicMock(), access_mode="kubeconfig", namespace="apps", label_selector="team=a"
+        )
+        flux_client._api_client = object()
+        custom_api = MagicMock()
+        custom_api.list_namespaced_custom_object = AsyncMock(return_value={"items": []})
+        with patch.object(_api_module, "CustomObjectsApi", return_value=custom_api):
+            await flux_client.async_fetch_fluxreports()
+        custom_api.list_namespaced_custom_object.assert_awaited_once_with(
+            group="fluxcd.controlplane.io",
+            version="v1",
+            namespace="apps",
+            plural="fluxreports",
+            label_selector="team=a",
+        )
+
+    @pytest.mark.asyncio
+    async def test_missing_image_crds_are_skipped(self):
+        """A cluster without the image controllers: 404, discovery says absent, empty result."""
+        flux_client = FluxKubernetesClient(hass=MagicMock(), access_mode="kubeconfig")
+        flux_client._api_client = object()
+        apis_api, custom_api = _no_flux_cluster()
+        with (
+            patch.object(_api_module, "CustomObjectsApi", return_value=custom_api),
+            patch.object(_api_module, "ApisApi", return_value=apis_api),
+            patch.object(flux_client, "_async_list_flux_resource", side_effect=ApiException(status=404)),
+        ):
+            assert await flux_client.async_fetch_imagepolicies() == []
+        assert ("image.toolkit.fluxcd.io", "imagepolicies") in flux_client._missing_until
+
+
+class TestRbacManifest:
+    """rbac.yaml grants list on every kind the integration polls."""
+
+    @staticmethod
+    def _rules() -> list[tuple[list[str], list[str], list[str]]]:
+        """Parse the ClusterRole into (apiGroups, resources, verbs) rules (no YAML lib)."""
+        text = (Path(__file__).parent.parent / "rbac.yaml").read_text()
+        cluster_role = text.split("kind: ClusterRole\n", 1)[1].split("\n---", 1)[0]
+        rules: list[tuple[list[str], list[str], list[str]]] = []
+        section = None
+        for raw_line in cluster_role.splitlines():
+            line = raw_line.strip()
+            if line.startswith("- apiGroups:"):
+                rules.append(([], [], []))
+                section = 0
+            elif line == "resources:":
+                section = 1
+            elif line == "verbs:":
+                section = 2
+            elif line.startswith("- ") and rules and section is not None:
+                rules[-1][section].append(line[2:].strip())
+        return rules
+
+    def test_every_polled_kind_can_be_listed(self):
+        from fluxcd_k8s.const import FLUX_RESOURCES
+
+        rules = self._rules()
+        assert rules
+        for crd in FLUX_RESOURCES:
+            assert any(
+                crd["group"] in groups and crd["plural"] in resources and "list" in verbs
+                for groups, resources, verbs in rules
+            ), crd["kind"]
