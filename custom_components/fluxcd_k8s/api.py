@@ -18,8 +18,9 @@ from .const import (
     FLUX_ARTIFACTGENERATOR,
     FLUX_AUTOMATION,
     FLUX_BUCKET,
+    CONTROLLER_NAMESPACE_KINDS,
+    DEFAULT_CONTROLLER_NAMESPACE,
     FLUX_CONTROLLER_NAMES,
-    FLUX_CONTROLLER_NAMESPACE,
     FLUX_DEPLOYMENTS,
     FLUX_EXTERNALARTIFACT,
     FLUX_FLUXINSTANCE,
@@ -69,6 +70,7 @@ class FluxKubernetesClient:
         label_selector: str = "",
         *,
         hass: HomeAssistant,
+        controller_namespace: str = DEFAULT_CONTROLLER_NAMESPACE,
     ) -> None:
         """Initialize the FluxCD client.
 
@@ -77,6 +79,8 @@ class FluxKubernetesClient:
             kubeconfig_path: Path to kubeconfig file (required if access_mode is 'kubeconfig').
             namespace: Kubernetes namespace to scope queries. Empty string means all namespaces.
             label_selector: Optional Kubernetes label selector to filter resources.
+            controller_namespace: Namespace of the Flux controllers and the
+                Flux Operator (and its FluxReport).
             hass: Home Assistant instance used to run blocking calls in the executor.
         """
         if hass is None:
@@ -87,6 +91,7 @@ class FluxKubernetesClient:
         self._kubeconfig_path = kubeconfig_path
         self._namespace = namespace
         self._label_selector = label_selector
+        self._controller_namespace = controller_namespace or DEFAULT_CONTROLLER_NAMESPACE
         self._api_client: ApiClient | None = None
         # (group, plural) -> API version the cluster serves, when it differs
         # from the one in const.py
@@ -286,6 +291,36 @@ class FluxKubernetesClient:
             _LOGGER.exception("Failed to connect to Kubernetes cluster")
             return False
 
+    async def async_check_label_selector(self, label_selector: str) -> bool:
+        """Return False if the API server rejects a label selector.
+
+        Lists at most one Deployment in the controller namespace with the
+        selector: a malformed selector is answered with HTTP 400 before any
+        object is read.  No access (401/403) or a missing namespace (404) says
+        nothing about the selector, so those count as accepted.  Connection
+        errors are raised to the caller.
+        """
+        if not self._api_client:
+            await self.async_init()
+        apps_api = client.AppsV1Api(self._api_client)
+        try:
+            await apps_api.list_namespaced_deployment(
+                namespace=self._controller_namespace,
+                label_selector=label_selector,
+                limit=1,
+            )
+        except ApiException as exc:
+            if exc.status == 400:
+                return False
+            if exc.status in (401, 403, 404):
+                _LOGGER.debug(
+                    "Could not check the label selector (HTTP %s); accepting it",
+                    exc.status,
+                )
+                return True
+            raise
+        return True
+
     # ------------------------------------------------------------------
     # Main entry point
     # ------------------------------------------------------------------
@@ -295,7 +330,7 @@ class FluxKubernetesClient:
 
         Iterates over each FluxCD resource kind across both Sources and
         Deployments categories and fetches them using the CustomObjectsApi.
-        Also fetches FluxCD controller Deployments from the flux-system namespace.
+        Also fetches FluxCD controller Deployments from the controller namespace.
 
         Returns a list of parsed FluxResource objects.
         """
@@ -410,10 +445,10 @@ class FluxKubernetesClient:
         return await self._async_fetch_single_kind(FLUX_FLUXREPORT)
 
     async def async_get_flux_controllers(self) -> list[FluxResource]:
-        """Fetch FluxCD controller Deployments from the flux-system namespace.
+        """Fetch FluxCD controller Deployments from the controller namespace.
 
-        Queries the Kubernetes AppsV1 API for Deployments in the flux-system
-        namespace and returns only the known FluxCD controller names as
+        Queries the Kubernetes AppsV1 API for Deployments in the controller
+        namespace (flux-system unless configured otherwise) and returns only the known FluxCD controller names as
         FluxResource objects with kind 'ControllerComponent'.  Missing
         controllers are handled gracefully — they simply do not appear in the
         returned list.
@@ -425,7 +460,7 @@ class FluxKubernetesClient:
         results: list[FluxResource] = []
         try:
             response = await apps_api.list_namespaced_deployment(
-                namespace=FLUX_CONTROLLER_NAMESPACE
+                namespace=self._controller_namespace
             )
             for deployment in response.items:
                 dep_name = deployment.metadata.name if deployment.metadata else ""
@@ -649,17 +684,24 @@ class FluxKubernetesClient:
 
         Uses list_namespaced_custom_object if a namespace is specified,
         otherwise uses list_cluster_custom_object to query all namespaces.
+        Kinds in CONTROLLER_NAMESPACE_KINDS are always listed in the
+        controller namespace, without the label selector.
         """
         kwargs: dict[str, Any] = {}
-        if self._label_selector:
+        namespace = self._namespace
+        if kind in CONTROLLER_NAMESPACE_KINDS:
+            # Flux's own report: always in the controller namespace, and the
+            # operator does not carry user labels over to it
+            namespace = self._controller_namespace
+        elif self._label_selector:
             kwargs["label_selector"] = self._label_selector
 
-        if self._namespace:
+        if namespace:
             # Fetch resources from a specific namespace
             response = await custom_api.list_namespaced_custom_object(
                 group=group,
                 version=version,
-                namespace=self._namespace,
+                namespace=namespace,
                 plural=plural,
                 **kwargs,
             )

@@ -4,7 +4,9 @@
 #   - FluxCD custom resources in every namespace (ClusterRole + ClusterRoleBinding)
 #   - Deployments in the flux-system namespace only (Role + RoleBinding), which
 #     is what the controller entities (source-controller, ..., flux-operator)
-#     are read from
+#     are read from. If Flux runs in another namespace, set that namespace as
+#     the integration's Controller Namespace AND in both `namespace:` fields of
+#     the Role and RoleBinding below.
 #
 # Before applying, set the service account Home Assistant authenticates as in
 # BOTH bindings below (the ClusterRoleBinding and the RoleBinding).
@@ -115,8 +117,9 @@ subjects:
     namespace: default
 ---
 # Controller monitoring: read the Flux controller Deployments.
-# Scoped to the flux-system namespace; delete this Role and its RoleBinding
-# if you do not want controller entities.
+# Scoped to the flux-system namespace (change it in the Role and the
+# RoleBinding if your Controller Namespace is different); delete this Role and
+# its RoleBinding if you do not want controller entities.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:

@@ -642,3 +642,35 @@ class TestFluxReportStatusAttributes:
         assert sensor.native_value == "suspended"
         assert attrs["suspended"] is True
         assert attrs["category"] == "controllers"
+
+
+class TestSetupEntryUsesRuntimeData:
+    """The sensor platform reads the coordinator from entry.runtime_data."""
+
+    def test_entities_come_from_runtime_data(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+
+        from fluxcd_k8s import sensor
+
+        resource = _make_resource("GitRepository", "flux-system", "flux-system")
+        coordinator = SimpleNamespace(
+            data={"GitRepository": [resource]},
+            async_add_listener=MagicMock(return_value=lambda: None),
+        )
+        entry = SimpleNamespace(
+            entry_id="e1", runtime_data=coordinator, async_on_unload=MagicMock()
+        )
+        hass = SimpleNamespace(data={})  # nothing in hass.data
+        added = []
+        # The SensorEntity stub has no unique_id property; HA's returns _attr_unique_id
+        uid = property(lambda self: self._attr_unique_id)
+        with (
+            patch.object(sensor.FluxCDResourceSensor, "unique_id", uid, create=True),
+            patch.object(sensor.FluxCDDiagnosticSensor, "unique_id", uid, create=True),
+        ):
+            asyncio.run(sensor.async_setup_entry(hass, entry, added.extend))
+        unique_ids = {e._attr_unique_id for e in added}
+        assert _build_unique_id("e1", resource) in unique_ids
+        entry.async_on_unload.assert_called_once()

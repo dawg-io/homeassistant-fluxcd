@@ -54,6 +54,10 @@ def _ensure_import_stubs() -> None:
                 super().__init_subclass__()
 
         ha_cfg.ConfigFlow = _StubConfigFlow
+    if not hasattr(ha_cfg, "OptionsFlow"):
+        ha_cfg.OptionsFlow = type("OptionsFlow", (), {})
+    if not hasattr(ha_cfg, "UnknownEntry"):
+        ha_cfg.UnknownEntry = type("UnknownEntry", (Exception,), {})
 
 
 def _load_config_flow_module():
@@ -147,6 +151,7 @@ class TestValidateInput:
             kubeconfig_path="/does/exist",
             namespace=_const.DEFAULT_NAMESPACE,
             label_selector="",
+            controller_namespace="flux-system",
         )
         mock_client.async_init.assert_awaited_once()
         mock_client.async_test_connection.assert_awaited_once()
@@ -365,3 +370,301 @@ class TestAsyncStepUser:
 
         assert result["errors"]["base"] == "cannot_connect"
         assert result["description_placeholders"] is None
+
+
+class _Entry:
+    """Config entry stand-in for the options flow."""
+
+    def __init__(self, entry_id="e1", unique_id="kubeconfig_/config/kubeconfig_all_", data=None, options=None,
+                 loaded=True):
+        self.entry_id = entry_id
+        self.unique_id = unique_id
+        # A loaded entry has the reload listener; a failed setup has none
+        self.update_listeners = [object()] if loaded else []
+        self.data = data if data is not None else {
+            _const.CONF_ACCESS_MODE: _const.ACCESS_MODE_KUBECONFIG,
+            _const.CONF_KUBECONFIG_PATH: "/config/kubeconfig",
+            _const.CONF_NAMESPACE: "",
+            _const.CONF_SCAN_INTERVAL: 60,
+            _const.CONF_LABEL_SELECTOR: "",
+        }
+        self.options = options or {}
+
+
+class TestOptionsFlow:
+    """The options flow changes what an entry watches."""
+
+    def _make_flow(self, entry, others=()):
+        hass = MagicMock()
+        hass.config_entries.async_get_entry = MagicMock(return_value=entry)
+        hass.config_entries.async_entries = MagicMock(return_value=[entry, *others])
+        hass.config_entries.async_update_entry = MagicMock()
+        flow = _config_flow.FluxCDOptionsFlow()
+        flow.hass = hass
+        flow.handler = entry.entry_id
+        flow.async_show_form = MagicMock(side_effect=lambda **kwargs: kwargs)
+        flow.async_create_entry = MagicMock(side_effect=lambda **kwargs: kwargs)
+        flow.async_abort = MagicMock(side_effect=lambda **kwargs: {"type": "abort", **kwargs})
+        return flow
+
+    @staticmethod
+    def _client(selector_ok=True, exc=None):
+        mock_client = MagicMock()
+        if exc is not None:
+            mock_client.async_check_label_selector = AsyncMock(side_effect=exc)
+        else:
+            mock_client.async_check_label_selector = AsyncMock(return_value=selector_ok)
+        mock_client.async_close = AsyncMock()
+        return mock_client
+
+    def test_get_options_flow_takes_no_entry_argument(self):
+        flow = _config_flow.ConfigFlow.async_get_options_flow(_Entry())
+        assert isinstance(flow, _config_flow.FluxCDOptionsFlow)
+
+    @pytest.mark.asyncio
+    async def test_form_shows_current_settings(self):
+        entry = _Entry(options={_const.CONF_SCAN_INTERVAL: 300})
+        flow = self._make_flow(entry)
+        with patch.object(_config_flow, "_options_schema", wraps=_config_flow._options_schema) as schema:
+            result = await flow.async_step_init()
+        assert result["step_id"] == "init"
+        assert result["errors"] == {}
+        current = schema.call_args.args[0]
+        assert current[_const.CONF_SCAN_INTERVAL] == 300
+        assert current[_const.CONF_CONTROLLER_NAMESPACE] == "flux-system"
+
+    @pytest.mark.asyncio
+    async def test_save_without_scope_change_keeps_unique_id(self):
+        entry = _Entry()
+        flow = self._make_flow(entry)
+        with patch.object(_config_flow, "FluxKubernetesClient") as client_cls:
+            result = await flow.async_step_init({_const.CONF_SCAN_INTERVAL: 30})
+        client_cls.assert_not_called()  # no selector to check
+        options = {
+            _const.CONF_SCAN_INTERVAL: 30,
+            _const.CONF_NAMESPACE: "",
+            _const.CONF_LABEL_SELECTOR: "",
+            _const.CONF_CONTROLLER_NAMESPACE: "flux-system",
+        }
+        flow.hass.config_entries.async_update_entry.assert_called_once_with(
+            entry,
+            unique_id=entry.unique_id,
+            title="FluxCD (all namespaces)",
+            options=options,
+        )
+        assert result["data"] == options
+
+    @pytest.mark.asyncio
+    async def test_scope_change_updates_unique_id_and_title_in_one_update(self):
+        entry = _Entry()
+        flow = self._make_flow(entry)
+        mock_client = self._client()
+        with patch.object(_config_flow, "FluxKubernetesClient", return_value=mock_client):
+            result = await flow.async_step_init(
+                {_const.CONF_NAMESPACE: "apps", _const.CONF_LABEL_SELECTOR: "team=a"}
+            )
+        flow.hass.config_entries.async_update_entry.assert_called_once()
+        kwargs = flow.hass.config_entries.async_update_entry.call_args.kwargs
+        assert kwargs["unique_id"] == "kubeconfig_/config/kubeconfig_apps_team=a"
+        assert kwargs["title"] == "FluxCD (apps)"
+        assert kwargs["options"][_const.CONF_NAMESPACE] == "apps"
+        assert result["data"] == kwargs["options"]
+        mock_client.async_check_label_selector.assert_awaited_once_with("team=a")
+        mock_client.async_close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_collision_with_another_entry(self):
+        entry = _Entry()
+        other = _Entry(entry_id="e2", unique_id="kubeconfig_/config/kubeconfig_apps_")
+        flow = self._make_flow(entry, others=[other])
+        result = await flow.async_step_init({_const.CONF_NAMESPACE: "apps"})
+        assert result["errors"] == {"base": "already_configured"}
+        flow.hass.config_entries.async_update_entry.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_collision_appearing_during_the_check(self):
+        """Another entry taking the unique ID while the selector is checked."""
+        entry = _Entry()
+        flow = self._make_flow(entry)
+        other = _Entry(entry_id="e2", unique_id="kubeconfig_/config/kubeconfig_apps_team=a")
+
+        async def _check(selector):
+            flow.hass.config_entries.async_entries.return_value = [entry, other]
+            return True
+
+        mock_client = self._client()
+        mock_client.async_check_label_selector = AsyncMock(side_effect=_check)
+        with patch.object(_config_flow, "FluxKubernetesClient", return_value=mock_client):
+            result = await flow.async_step_init(
+                {_const.CONF_NAMESPACE: "apps", _const.CONF_LABEL_SELECTOR: "team=a"}
+            )
+        assert result["errors"] == {"base": "already_configured"}
+        flow.hass.config_entries.async_update_entry.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("user_input", "error"),
+        [
+            ({_const.CONF_NAMESPACE: "Apps"}, "invalid_namespace"),
+            ({_const.CONF_CONTROLLER_NAMESPACE: "flux_system"}, "invalid_controller_namespace"),
+        ],
+    )
+    async def test_invalid_namespaces(self, user_input, error):
+        flow = self._make_flow(_Entry())
+        result = await flow.async_step_init(user_input)
+        assert result["errors"] == {"base": error}
+        flow.hass.config_entries.async_update_entry.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("value", ["", "   "])
+    async def test_blank_controller_namespace_is_an_error(self, value):
+        flow = self._make_flow(_Entry())
+        result = await flow.async_step_init({_const.CONF_CONTROLLER_NAMESPACE: value})
+        assert result["errors"] == {"base": "invalid_controller_namespace"}
+        flow.hass.config_entries.async_update_entry.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_spaces_are_trimmed(self):
+        flow = self._make_flow(_Entry())
+        with patch.object(_config_flow, "FluxKubernetesClient", return_value=self._client()):
+            result = await flow.async_step_init(
+                {_const.CONF_NAMESPACE: " apps ", _const.CONF_LABEL_SELECTOR: " team=a ",
+                 _const.CONF_CONTROLLER_NAMESPACE: " flux-system "}
+            )
+        assert result["data"][_const.CONF_NAMESPACE] == "apps"
+        assert result["data"][_const.CONF_LABEL_SELECTOR] == "team=a"
+        kwargs = flow.hass.config_entries.async_update_entry.call_args.kwargs
+        assert kwargs["unique_id"] == "kubeconfig_/config/kubeconfig_apps_team=a"
+
+    @pytest.mark.asyncio
+    async def test_collision_with_an_older_entry_saved_with_spaces(self):
+        entry = _Entry()
+        other_data = {**_Entry().data, _const.CONF_NAMESPACE: " apps "}
+        other = _Entry(entry_id="e2", unique_id="kubeconfig_/config/kubeconfig_ apps _", data=other_data)
+        flow = self._make_flow(entry, others=[other])
+        result = await flow.async_step_init({_const.CONF_NAMESPACE: "apps"})
+        assert result["errors"] == {"base": "already_configured"}
+
+    @pytest.mark.asyncio
+    async def test_entry_removed_before_the_form(self):
+        flow = self._make_flow(_Entry())
+        flow.hass.config_entries.async_get_entry.return_value = None
+        result = await flow.async_step_init()
+        assert result == {"type": "abort", "reason": "entry_removed"}
+
+    @pytest.mark.asyncio
+    async def test_entry_removed_during_the_check(self):
+        entry = _Entry()
+        flow = self._make_flow(entry)
+
+        async def _check(selector):
+            flow.hass.config_entries.async_get_entry.return_value = None
+            return True
+
+        mock_client = self._client()
+        mock_client.async_check_label_selector = AsyncMock(side_effect=_check)
+        with patch.object(_config_flow, "FluxKubernetesClient", return_value=mock_client):
+            result = await flow.async_step_init({_const.CONF_LABEL_SELECTOR: "app=a"})
+        assert result == {"type": "abort", "reason": "entry_removed"}
+        flow.hass.config_entries.async_update_entry.assert_not_called()
+        mock_client.async_close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_loaded_entry_reloads_through_its_listener_only(self):
+        flow = self._make_flow(_Entry(loaded=True))
+        await flow.async_step_init({_const.CONF_SCAN_INTERVAL: 30})
+        flow.hass.config_entries.async_schedule_reload.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_failed_entry_is_set_up_again_after_saving(self):
+        entry = _Entry(loaded=False)
+        flow = self._make_flow(entry)
+        await flow.async_step_init({_const.CONF_SCAN_INTERVAL: 30})
+        flow.hass.config_entries.async_schedule_reload.assert_called_once_with("e1")
+
+    @pytest.mark.asyncio
+    async def test_rejected_label_selector(self):
+        flow = self._make_flow(_Entry())
+        mock_client = self._client(selector_ok=False)
+        with patch.object(_config_flow, "FluxKubernetesClient", return_value=mock_client):
+            result = await flow.async_step_init({_const.CONF_LABEL_SELECTOR: "app in (a"})
+        assert result["errors"] == {"base": "invalid_label_selector"}
+        mock_client.async_close.assert_awaited_once()
+        flow.hass.config_entries.async_update_entry.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_selector_check_cannot_connect(self):
+        flow = self._make_flow(_Entry())
+        mock_client = self._client(exc=OSError("unreachable"))
+        with patch.object(_config_flow, "FluxKubernetesClient", return_value=mock_client):
+            result = await flow.async_step_init({_const.CONF_LABEL_SELECTOR: "app=a"})
+        assert result["errors"] == {"base": "cannot_connect"}
+        mock_client.async_close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_controller_namespace_change_rechecks_selector_there(self):
+        entry = _Entry(options={_const.CONF_LABEL_SELECTOR: "app=a"})
+        flow = self._make_flow(entry)
+        mock_client = self._client()
+        with patch.object(_config_flow, "FluxKubernetesClient", return_value=mock_client) as client_cls:
+            await flow.async_step_init({_const.CONF_CONTROLLER_NAMESPACE: "flux-ops"})
+        assert client_cls.call_args.kwargs["controller_namespace"] == "flux-ops"
+        mock_client.async_check_label_selector.assert_awaited_once_with("app=a")
+
+
+class TestUserStepSettings:
+    """The first setup form cleans up and checks the settings like the options flow."""
+
+    def _flow(self, entries=()):
+        hass = _hass_with_config_dir()
+        hass.config_entries = MagicMock()
+        hass.config_entries.async_entries = MagicMock(return_value=list(entries))
+        flow = TestAsyncStepUser()._make_flow(hass)
+        flow.async_abort = MagicMock(side_effect=lambda **kwargs: {"type": "abort", **kwargs})
+        return flow
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("field", "value", "error"),
+        [
+            (_const.CONF_CONTROLLER_NAMESPACE, "Flux", "invalid_controller_namespace"),
+            (_const.CONF_CONTROLLER_NAMESPACE, " ", "invalid_controller_namespace"),
+            (_const.CONF_NAMESPACE, "my_apps", "invalid_namespace"),
+        ],
+    )
+    async def test_invalid_namespaces(self, field, value, error):
+        flow = self._flow()
+        result = await flow.async_step_user(
+            {_const.CONF_ACCESS_MODE: _const.ACCESS_MODE_IN_CLUSTER, field: value}
+        )
+        assert result["errors"] == {"base": error}
+
+    @pytest.mark.asyncio
+    async def test_settings_are_trimmed_before_unique_id_and_storage(self):
+        flow = self._flow()
+        with patch.object(_config_flow, "validate_input", AsyncMock(return_value={"title": "FluxCD (apps)"})):
+            result = await flow.async_step_user(
+                {
+                    _const.CONF_ACCESS_MODE: _const.ACCESS_MODE_IN_CLUSTER,
+                    _const.CONF_NAMESPACE: " apps ",
+                    _const.CONF_LABEL_SELECTOR: " team=a ",
+                    _const.CONF_CONTROLLER_NAMESPACE: "flux-system",
+                }
+            )
+        flow.async_set_unique_id.assert_awaited_once_with("in_cluster__apps_team=a")
+        assert result["data"][_const.CONF_NAMESPACE] == "apps"
+        assert result["data"][_const.CONF_LABEL_SELECTOR] == "team=a"
+
+    @pytest.mark.asyncio
+    async def test_older_entry_with_spaces_counts_as_configured(self):
+        older = _Entry(
+            entry_id="old",
+            unique_id="in_cluster__ apps _",
+            data={_const.CONF_ACCESS_MODE: _const.ACCESS_MODE_IN_CLUSTER, _const.CONF_NAMESPACE: " apps "},
+        )
+        flow = self._flow(entries=[older])
+        with patch.object(_config_flow, "validate_input", AsyncMock(return_value={"title": "FluxCD (apps)"})):
+            result = await flow.async_step_user(
+                {_const.CONF_ACCESS_MODE: _const.ACCESS_MODE_IN_CLUSTER, _const.CONF_NAMESPACE: "apps"}
+            )
+        assert result == {"type": "abort", "reason": "already_configured"}

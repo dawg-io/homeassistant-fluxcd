@@ -11,6 +11,7 @@ CONF_KUBECONFIG_PATH = "kubeconfig_path"
 CONF_NAMESPACE = "namespace"
 CONF_SCAN_INTERVAL = "scan_interval"
 CONF_LABEL_SELECTOR = "label_selector"
+CONF_CONTROLLER_NAMESPACE = "controller_namespace"
 
 # Access modes
 ACCESS_MODE_IN_CLUSTER = "in_cluster"
@@ -20,6 +21,9 @@ ACCESS_MODE_KUBECONFIG = "kubeconfig"
 DEFAULT_NAME = "FluxCD"
 DEFAULT_SCAN_INTERVAL = 60  # seconds
 DEFAULT_NAMESPACE = ""  # empty means all namespaces
+DEFAULT_LABEL_SELECTOR = ""
+# Where the Flux controllers (and the Flux Operator with its FluxReport) run
+DEFAULT_CONTROLLER_NAMESPACE = "flux-system"
 
 # Categories
 CATEGORY_SOURCES = "Sources"
@@ -188,7 +192,8 @@ FLUX_RECEIVER = {
 
 # Reports: the Flux Operator keeps one cluster-wide FluxReport (named "flux")
 # in its own namespace.  It reports on Flux itself, so it sits with the
-# controllers.
+# controllers, and it is always read from the controller namespace (see
+# CONTROLLER_NAMESPACE_KINDS).
 FLUX_FLUXREPORT = {
     "group": "fluxcd.controlplane.io",
     "version": "v1",
@@ -197,6 +202,11 @@ FLUX_FLUXREPORT = {
     "category": CATEGORY_CONTROLLERS,
     "resource_type": "Flux Reports",
 }
+
+# Kinds read from the controller namespace, whatever namespace and label
+# selector the entry watches: the operator creates the FluxReport itself,
+# without user labels.
+CONTROLLER_NAMESPACE_KINDS = frozenset({"FluxReport"})
 
 # Grouped lists
 FLUX_SOURCES = [
@@ -241,10 +251,12 @@ STATE_DEGRADED = "degraded"
 
 # ---------------------------------------------------------------------------
 # FluxCD controller component definitions
-# These are Kubernetes Deployments running in the flux-system namespace.
+# These are Kubernetes Deployments in the controller namespace
+# (CONF_CONTROLLER_NAMESPACE, flux-system by default).
 # ---------------------------------------------------------------------------
 
-FLUX_CONTROLLER_NAMESPACE = "flux-system"
+# Kept for code that imported it; the namespace in use comes from the settings.
+FLUX_CONTROLLER_NAMESPACE = DEFAULT_CONTROLLER_NAMESPACE
 
 FLUX_CONTROLLER_NAMES = [
     "source-controller",
@@ -254,7 +266,7 @@ FLUX_CONTROLLER_NAMES = [
     "image-reflector-controller",
     "image-automation-controller",
     "source-watcher",
-    # Flux Operator (optional); installed in flux-system by default
+    # Flux Operator (optional); installed in the controller namespace
     "flux-operator",
 ]
 

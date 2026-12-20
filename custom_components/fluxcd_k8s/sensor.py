@@ -137,7 +137,7 @@ async def async_setup_entry(
     Creates one primary status sensor and several diagnostic sensors for
     each FluxCD resource discovered in the Kubernetes cluster.
     """
-    coordinator: FluxCDCoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator: FluxCDCoordinator = entry.runtime_data
 
     sensors: list[SensorEntity] = []
     if coordinator.data:
