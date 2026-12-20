@@ -47,6 +47,13 @@ _ha = _make_ha_stub("homeassistant")
 _ha_components = _make_ha_stub("homeassistant.components")
 _ha_sensor = _make_ha_stub("homeassistant.components.sensor")
 _ha_sensor.SensorEntity = object
+
+
+class _SensorDeviceClass:  # noqa: D101
+    ENUM = "enum"
+
+
+_ha_sensor.SensorDeviceClass = _SensorDeviceClass
 _ha_const = _make_ha_stub("homeassistant.const")
 
 
@@ -57,6 +64,7 @@ class _EntityCategory:  # noqa: D101
 _ha_const.EntityCategory = _EntityCategory
 _ha_core = _make_ha_stub("homeassistant.core")
 _ha_core.HomeAssistant = object
+_ha_core.callback = lambda func: func
 _ha_helpers = _make_ha_stub("homeassistant.helpers")
 _ha_ep = _make_ha_stub("homeassistant.helpers.entity_platform")
 _ha_ep.AddEntitiesCallback = object

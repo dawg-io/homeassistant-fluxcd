@@ -16,18 +16,25 @@ from kubernetes_asyncio.client.exceptions import ApiException
 from .const import (
     ACCESS_MODE_IN_CLUSTER,
     FLUX_ARTIFACTGENERATOR,
+    FLUX_AUTOMATION,
     FLUX_BUCKET,
+    CONTROLLER_NAMESPACE_KINDS,
+    DEFAULT_CONTROLLER_NAMESPACE,
     FLUX_CONTROLLER_NAMES,
-    FLUX_CONTROLLER_NAMESPACE,
     FLUX_DEPLOYMENTS,
     FLUX_EXTERNALARTIFACT,
     FLUX_FLUXINSTANCE,
+    FLUX_FLUXREPORT,
     FLUX_GITREPOSITORY,
     FLUX_HELMCHART,
     FLUX_HELMRELEASE,
     FLUX_HELMREPOSITORY,
+    FLUX_IMAGEPOLICY,
+    FLUX_IMAGEREPOSITORY,
+    FLUX_IMAGEUPDATEAUTOMATION,
     FLUX_KUSTOMIZATION,
     FLUX_OCIREPOSITORY,
+    FLUX_RECEIVER,
     FLUX_RESOURCES,
     FLUX_RESOURCESET,
     FLUX_RESOURCESETINPUTPROVIDER,
@@ -63,6 +70,7 @@ class FluxKubernetesClient:
         label_selector: str = "",
         *,
         hass: HomeAssistant,
+        controller_namespace: str = DEFAULT_CONTROLLER_NAMESPACE,
     ) -> None:
         """Initialize the FluxCD client.
 
@@ -71,6 +79,8 @@ class FluxKubernetesClient:
             kubeconfig_path: Path to kubeconfig file (required if access_mode is 'kubeconfig').
             namespace: Kubernetes namespace to scope queries. Empty string means all namespaces.
             label_selector: Optional Kubernetes label selector to filter resources.
+            controller_namespace: Namespace of the Flux controllers and the
+                Flux Operator (and its FluxReport).
             hass: Home Assistant instance used to run blocking calls in the executor.
         """
         if hass is None:
@@ -81,6 +91,7 @@ class FluxKubernetesClient:
         self._kubeconfig_path = kubeconfig_path
         self._namespace = namespace
         self._label_selector = label_selector
+        self._controller_namespace = controller_namespace or DEFAULT_CONTROLLER_NAMESPACE
         self._api_client: ApiClient | None = None
         # (group, plural) -> API version the cluster serves, when it differs
         # from the one in const.py
@@ -92,6 +103,10 @@ class FluxKubernetesClient:
         self._discovery_warned: set[tuple[str, str]] = set()
         # API group -> served versions, fetched at most once per poll
         self._api_groups: dict[str, list[str]] | None = None
+        # Kinds read completely during the poll in progress, and during the
+        # last finished poll (see complete_kinds)
+        self._poll_complete: set[str] = set()
+        self._complete_kinds: frozenset[str] = frozenset()
 
     async def async_init(self) -> None:
         """Initialize the Kubernetes API client.
@@ -145,12 +160,26 @@ class FluxKubernetesClient:
 
     @staticmethod
     def _create_ssl_context(
-        ca_cert: str | None, cert_file: str | None, key_file: str | None
+        ca_cert: str | None,
+        cert_file: str | None,
+        key_file: str | None,
+        verify_ssl: bool = True,
+        disable_strict_ssl_verification: bool = False,
     ) -> ssl.SSLContext:
-        """Create an SSL context, including optional client cert loading."""
+        """Create an SSL context, including optional client cert loading.
+
+        Mirrors kubernetes-asyncio's RESTClientObject: a kubeconfig with
+        ``insecure-skip-tls-verify: true`` sets ``verify_ssl`` to False, which
+        turns certificate and hostname checks off.
+        """
         ssl_context = ssl.create_default_context(cafile=ca_cert)
         if cert_file:
             ssl_context.load_cert_chain(cert_file, keyfile=key_file)
+        if not verify_ssl:
+            ssl_context.check_hostname = False
+            ssl_context.verify_mode = ssl.CERT_NONE
+        if disable_strict_ssl_verification:
+            ssl_context.verify_flags &= ~ssl.VERIFY_X509_STRICT
         return ssl_context
 
     async def _async_create_api_client(
@@ -163,6 +192,8 @@ class FluxKubernetesClient:
             configuration.ssl_ca_cert,
             configuration.cert_file,
             configuration.key_file,
+            bool(getattr(configuration, "verify_ssl", True)),
+            bool(getattr(configuration, "disable_strict_ssl_verification", False)),
         )
         if self.__class__._cached_user_agent is None:
             kubernetes_asyncio_version = await self._hass.async_add_executor_job(
@@ -211,7 +242,8 @@ class FluxKubernetesClient:
         rest_client.proxy_headers = configuration.proxy_headers
         rest_client.pool_manager = aiohttp.ClientSession(
             connector=connector,
-            trust_env=True,
+            # Configuration.trust_env exists from kubernetes-asyncio 37 on
+            trust_env=getattr(configuration, "trust_env", True),
             read_bufsize=KUBERNETES_CLIENT_READ_BUFFER_SIZE,
         )
 
@@ -263,16 +295,59 @@ class FluxKubernetesClient:
             _LOGGER.exception("Failed to connect to Kubernetes cluster")
             return False
 
+    async def async_check_label_selector(self, label_selector: str) -> bool:
+        """Return False if the API server rejects a label selector.
+
+        Lists at most one Deployment in the controller namespace with the
+        selector: a malformed selector is answered with HTTP 400 before any
+        object is read.  No access (401/403) or a missing namespace (404) says
+        nothing about the selector, so those count as accepted.  Connection
+        errors are raised to the caller.
+        """
+        if not self._api_client:
+            await self.async_init()
+        apps_api = client.AppsV1Api(self._api_client)
+        try:
+            await apps_api.list_namespaced_deployment(
+                namespace=self._controller_namespace,
+                label_selector=label_selector,
+                limit=1,
+            )
+        except ApiException as exc:
+            if exc.status == 400:
+                return False
+            if exc.status in (401, 403, 404):
+                _LOGGER.debug(
+                    "Could not check the label selector (HTTP %s); accepting it",
+                    exc.status,
+                )
+                return True
+            raise
+        return True
+
     # ------------------------------------------------------------------
     # Main entry point
     # ------------------------------------------------------------------
+
+    @property
+    def complete_kinds(self) -> frozenset[str]:
+        """Kinds the last full poll read completely.
+
+        A kind is complete only when its list call succeeded, the answer was
+        not cut short (no continue token) and every item parsed; for
+        ControllerComponent, when the Deployments list succeeded and every
+        controller Deployment parsed.  A kind that is not installed, could not
+        be looked up, or failed in any way is not complete: its absence from
+        the results says nothing about whether its resources still exist.
+        """
+        return self._complete_kinds
 
     async def async_get_all_flux_resources(self) -> list[FluxResource]:
         """Fetch all FluxCD resources from the Kubernetes cluster.
 
         Iterates over each FluxCD resource kind across both Sources and
         Deployments categories and fetches them using the CustomObjectsApi.
-        Also fetches FluxCD controller Deployments from the flux-system namespace.
+        Also fetches FluxCD controller Deployments from the controller namespace.
 
         Returns a list of parsed FluxResource objects.
         """
@@ -282,6 +357,7 @@ class FluxKubernetesClient:
         custom_api = CustomObjectsApi(self._api_client)
         all_resources: list[FluxResource] = []
         self._api_groups = None
+        self._poll_complete = set()
 
         for flux_crd in FLUX_RESOURCES:
             try:
@@ -296,6 +372,7 @@ class FluxKubernetesClient:
         # Also fetch FluxCD controller deployments
         all_resources.extend(await self.async_get_flux_controllers())
 
+        self._complete_kinds = frozenset(self._poll_complete)
         return all_resources
 
     # ------------------------------------------------------------------
@@ -309,6 +386,10 @@ class FluxKubernetesClient:
     async def async_fetch_deployments(self) -> list[FluxResource]:
         """Fetch all FluxCD Deployment resources."""
         return await self._async_fetch_group(FLUX_DEPLOYMENTS)
+
+    async def async_fetch_automation(self) -> list[FluxResource]:
+        """Fetch all FluxCD Automation resources (image automation, Receivers)."""
+        return await self._async_fetch_group(FLUX_AUTOMATION)
 
     # ------------------------------------------------------------------
     # Per-resource-type fetch functions
@@ -362,11 +443,31 @@ class FluxKubernetesClient:
         """Fetch ResourceSet resources."""
         return await self._async_fetch_single_kind(FLUX_RESOURCESET)
 
-    async def async_get_flux_controllers(self) -> list[FluxResource]:
-        """Fetch FluxCD controller Deployments from the flux-system namespace.
+    async def async_fetch_imagerepositories(self) -> list[FluxResource]:
+        """Fetch ImageRepository resources."""
+        return await self._async_fetch_single_kind(FLUX_IMAGEREPOSITORY)
 
-        Queries the Kubernetes AppsV1 API for Deployments in the flux-system
-        namespace and returns only the known FluxCD controller names as
+    async def async_fetch_imagepolicies(self) -> list[FluxResource]:
+        """Fetch ImagePolicy resources."""
+        return await self._async_fetch_single_kind(FLUX_IMAGEPOLICY)
+
+    async def async_fetch_imageupdateautomations(self) -> list[FluxResource]:
+        """Fetch ImageUpdateAutomation resources."""
+        return await self._async_fetch_single_kind(FLUX_IMAGEUPDATEAUTOMATION)
+
+    async def async_fetch_receivers(self) -> list[FluxResource]:
+        """Fetch Receiver resources."""
+        return await self._async_fetch_single_kind(FLUX_RECEIVER)
+
+    async def async_fetch_fluxreports(self) -> list[FluxResource]:
+        """Fetch FluxReport resources (one per Flux Operator, named "flux")."""
+        return await self._async_fetch_single_kind(FLUX_FLUXREPORT)
+
+    async def async_get_flux_controllers(self) -> list[FluxResource]:
+        """Fetch FluxCD controller Deployments from the controller namespace.
+
+        Queries the Kubernetes AppsV1 API for Deployments in the controller
+        namespace (flux-system unless configured otherwise) and returns only the known FluxCD controller names as
         FluxResource objects with kind 'ControllerComponent'.  Missing
         controllers are handled gracefully — they simply do not appear in the
         returned list.
@@ -378,8 +479,9 @@ class FluxKubernetesClient:
         results: list[FluxResource] = []
         try:
             response = await apps_api.list_namespaced_deployment(
-                namespace=FLUX_CONTROLLER_NAMESPACE
+                namespace=self._controller_namespace
             )
+            complete = not getattr(response.metadata, "_continue", None)
             for deployment in response.items:
                 dep_name = deployment.metadata.name if deployment.metadata else ""
                 if dep_name not in FLUX_CONTROLLER_NAMES:
@@ -388,11 +490,14 @@ class FluxKubernetesClient:
                     raw = self._api_client.sanitize_for_serialization(deployment)
                     results.append(parse_controller_deployment(raw))
                 except Exception:
+                    complete = False
                     _LOGGER.warning(
                         "Failed to parse controller deployment: %s",
                         dep_name,
                         exc_info=True,
                     )
+            if complete:
+                self._poll_complete.add("ControllerComponent")
         except Exception:
             _LOGGER.warning(
                 "Failed to fetch FluxCD controller components, skipping",
@@ -602,17 +707,24 @@ class FluxKubernetesClient:
 
         Uses list_namespaced_custom_object if a namespace is specified,
         otherwise uses list_cluster_custom_object to query all namespaces.
+        Kinds in CONTROLLER_NAMESPACE_KINDS are always listed in the
+        controller namespace, without the label selector.
         """
         kwargs: dict[str, Any] = {}
-        if self._label_selector:
+        namespace = self._namespace
+        if kind in CONTROLLER_NAMESPACE_KINDS:
+            # Flux's own report: always in the controller namespace, and the
+            # operator does not carry user labels over to it
+            namespace = self._controller_namespace
+        elif self._label_selector:
             kwargs["label_selector"] = self._label_selector
 
-        if self._namespace:
+        if namespace:
             # Fetch resources from a specific namespace
             response = await custom_api.list_namespaced_custom_object(
                 group=group,
                 version=version,
-                namespace=self._namespace,
+                namespace=namespace,
                 plural=plural,
                 **kwargs,
             )
@@ -627,10 +739,14 @@ class FluxKubernetesClient:
 
         items: list[dict[str, Any]] = response.get("items", [])
         resources: list[FluxResource] = []
+        # A continue token means the server cut the list short (the
+        # integration never asks for pages, so this should not happen)
+        complete = not (response.get("metadata") or {}).get("continue")
         for item in items:
             try:
                 resources.append(parse_flux_resource(item, kind, category))
             except Exception:
+                complete = False
                 _LOGGER.warning(
                     "Failed to parse %s resource: %s",
                     kind,
@@ -638,5 +754,7 @@ class FluxKubernetesClient:
                     exc_info=True,
                 )
 
+        if complete:
+            self._poll_complete.add(kind)
         _LOGGER.debug("Fetched %d %s resources", len(resources), kind)
         return resources
