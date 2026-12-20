@@ -1411,6 +1411,20 @@ class TestHelmReleaseHistory:
             assert resource.diagnostic_attributes["last_applied_revision"] == ""
             assert resource.diagnostic_attributes["last_release_revision"] is None
 
+    def test_legacy_last_applied_revision_is_used_without_history(self):
+        """An old cluster served through the version fallback (v2beta1 shape)."""
+        raw = _chart_ref_release(None, lastAppliedRevision="6.5.3", lastReleaseRevision=4)
+        diag = parse_flux_resource(raw, "HelmRelease", "Deployments").diagnostic_attributes
+        assert diag["last_applied_revision"] == "6.5.3"
+        assert diag["last_release_revision"] == 4
+
+    def test_legacy_last_applied_revision_is_ignored_when_history_exists(self):
+        raw = _chart_ref_release(
+            [_snapshot(1, "failed", "7.0.0")], lastAppliedRevision="6.5.3"
+        )
+        diag = parse_flux_resource(raw, "HelmRelease", "Deployments").diagnostic_attributes
+        assert diag["last_applied_revision"] == ""
+
     def test_deprecated_last_release_revision_is_used_without_history(self):
         raw = _chart_ref_release(None, lastReleaseRevision=7)
         diag = parse_flux_resource(raw, "HelmRelease", "Deployments").diagnostic_attributes

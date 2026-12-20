@@ -370,8 +370,11 @@ def _parse_helm_release_attrs(
     }
     diagnostic: dict[str, Any] = {
         "interval": spec.get("interval", ""),
-        # Chart version of the currently deployed release
-        "last_applied_revision": deployed.get("chartVersion", ""),
+        # Chart version of the currently deployed release.  Objects served by
+        # a pre-v2 API have no history and still carry lastAppliedRevision.
+        "last_applied_revision": deployed.get("chartVersion", "")
+        if history
+        else status.get("lastAppliedRevision", ""),
         "last_attempted_revision": status.get("lastAttemptedRevision", ""),
         "last_release_revision": latest.get("version")
         if latest
