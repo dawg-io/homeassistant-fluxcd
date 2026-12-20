@@ -674,3 +674,38 @@ class TestSetupEntryUsesRuntimeData:
         unique_ids = {e._attr_unique_id for e in added}
         assert _build_unique_id("e1", resource) in unique_ids
         entry.async_on_unload.assert_called_once()
+
+
+class TestRemovedResourcesAreForgotten:
+    """After a device is removed, its entities are created again if the resource returns."""
+
+    def test_removed_keys_clear_known_ids(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+
+        from fluxcd_k8s import sensor
+
+        resource = _make_resource("Kustomization", "web", "apps")
+        entry = SimpleNamespace(entry_id="e1")
+        coordinator = SimpleNamespace(data={"Kustomization": [resource]}, removed_keys=set())
+        known: set[str] = set()
+        added: list = []
+        uid = property(lambda self: self._attr_unique_id)
+        with (
+            patch.object(sensor.FluxCDResourceSensor, "unique_id", uid, create=True),
+            patch.object(sensor.FluxCDDiagnosticSensor, "unique_id", uid, create=True),
+        ):
+            sensor._async_check_new_entities(coordinator, entry, added.extend, known)
+            first = {e._attr_unique_id for e in added}
+            assert first == sensor._entity_unique_ids("e1", "Kustomization", "apps", "web")
+
+            # Polled again: nothing new
+            added.clear()
+            sensor._async_check_new_entities(coordinator, entry, added.extend, known)
+            assert added == []
+
+            # Device removed, resource back on the next poll: all entities again
+            coordinator.removed_keys.add(("Kustomization", "apps", "web"))
+            sensor._async_check_new_entities(coordinator, entry, added.extend, known)
+            assert {e._attr_unique_id for e in added} == first
+            assert coordinator.removed_keys == set()

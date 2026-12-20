@@ -25,6 +25,7 @@ from .const import (
 from .coordinator import FluxCDCoordinator
 from .kubeconfig import KubeconfigNotFound
 from .settings import entry_settings
+from .stale import check_manual_removal
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -129,6 +130,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: FluxConfigEntry) -> bool
 async def _async_reload_entry(hass: HomeAssistant, entry: FluxConfigEntry) -> None:
     """Reload the entry after its options changed."""
     await hass.config_entries.async_reload(entry.entry_id)
+
+
+async def async_remove_config_entry_device(
+    hass: HomeAssistant, entry: FluxConfigEntry, device_entry: dr.DeviceEntry
+) -> bool:
+    """Allow deleting a device by hand unless its resource is still listed.
+
+    A device whose resource is in the latest poll would only come back, so
+    deleting it is refused.  Anything else may go: if the resource does still
+    exist (say its kind could not be read), the device returns on a later poll.
+    """
+    coordinator = getattr(entry, "runtime_data", None)
+    allowed, key = check_manual_removal(
+        entry.entry_id,
+        device_entry.identifiers,
+        coordinator.data if coordinator is not None else None,
+    )
+    if allowed and key is not None and coordinator is not None:
+        coordinator.removed_keys.add(key)
+    return allowed
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: FluxConfigEntry) -> bool:

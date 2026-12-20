@@ -174,6 +174,17 @@ def _async_check_new_entities(
     known_ids: set[str],
 ) -> None:
     """Check for new FluxCD resources and add entities for them."""
+    # Devices removed since the last check (their resource left the cluster,
+    # or the user deleted them) took their entities with them: forget those
+    # unique IDs so the entities are created again if the resource returns.
+    removed = getattr(coordinator, "removed_keys", None)
+    if removed:
+        for kind, namespace, name in list(removed):
+            known_ids.difference_update(
+                _entity_unique_ids(entry.entry_id, kind, namespace, name)
+            )
+        removed.clear()
+
     if not coordinator.data:
         return
 
@@ -193,6 +204,13 @@ def _async_check_new_entities(
 
     if new_sensors:
         async_add_entities(new_sensors)
+
+
+def _entity_unique_ids(entry_id: str, kind: str, namespace: str, name: str) -> set[str]:
+    """Return the unique IDs of every entity created for one resource."""
+    base = _unique_id_key(entry_id, kind, namespace, name)
+    defs = list(_COMMON_DIAGNOSTIC_SENSORS) + _KIND_EXTRA_DIAGNOSTIC_SENSORS.get(kind, [])
+    return {base} | {f"{base}_{attr_key}" for attr_key, _name, _icon in defs}
 
 
 def _unique_id_key(entry_id: str, kind: str, namespace: str, name: str) -> str:
