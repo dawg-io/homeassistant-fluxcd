@@ -154,7 +154,7 @@ You can add the integration more than once — for example one entry per namespa
 
 ### Changing settings later
 
-Open **Settings → Devices & Services → FluxCD** and click **Configure** on the entry to change the **Scan Interval**, **Namespace**, **Label Selector** or **Controller Namespace** without removing and re-adding the integration. Saving reloads the entry; entities and their history stay.
+Open **Settings → Devices & Services → FluxCD** and click **Configure** on the entry to change the **Scan Interval**, **Namespace**, **Label Selector** or **Controller Namespace** without removing and re-adding the integration. Saving changed settings reloads the entry (saving without a change does nothing); entities and their history stay.
 
 - A namespace must be a valid Kubernetes namespace name (lowercase letters, digits and `-`); leave **Namespace** empty to watch all namespaces. The **Controller Namespace** cannot be empty. Spaces around any value are removed (the first setup form checks the same way).
 - If the entry had failed to set up (say the cluster was unreachable), saving the settings tries to set it up again.
