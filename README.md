@@ -15,6 +15,7 @@ A custom Home Assistant integration that monitors **FluxCD resources in Kubernet
   - [Step 2 — Choose how Home Assistant reaches your cluster](#step-2--choose-how-home-assistant-reaches-your-cluster)
   - [Step 3 — Apply the Kubernetes RBAC](#step-3--apply-the-kubernetes-rbac)
   - [Step 4 — Add the integration in Home Assistant](#step-4--add-the-integration-in-home-assistant)
+  - [Changing settings later](#changing-settings-later)
   - [Troubleshooting](#troubleshooting)
 - [Features](#features)
 - [Companion Lovelace Card](#companion-lovelace-card)
@@ -129,7 +130,7 @@ This creates a `ClusterRole` named `fluxcd-hass-reader` with `get`, `list`, and 
 - `receivers` (`notification.toolkit.fluxcd.io`)
 - `fluxinstances`, `resourcesets`, `resourcesetinputproviders`, `fluxreports` (`fluxcd.controlplane.io`)
 
-It also creates a `Role` named `fluxcd-hass-controllers-reader` in the `flux-system` namespace with `get` and `list` on `deployments` (`apps`). That is what **controller monitoring** (source-controller, kustomize-controller, flux-operator, etc.) reads, and it is limited to that one namespace. If you do not want controller entities, delete the `Role` and its `RoleBinding` from the manifest; the integration still starts without them.
+It also creates a `Role` named `fluxcd-hass-controllers-reader` in the `flux-system` namespace with `get` and `list` on `deployments` (`apps`). That is what **controller monitoring** (source-controller, kustomize-controller, flux-operator, etc.) reads, and it is limited to that one namespace. If Flux runs in another namespace, change both `namespace: flux-system` lines of the `Role` and `RoleBinding` to it and set the same namespace as the **Controller Namespace** in [Step 4](#step-4--add-the-integration-in-home-assistant). If you do not want controller entities, delete the `Role` and its `RoleBinding` from the manifest; the integration still starts without them.
 
 > **Upgrading from an older `rbac.yaml`?** Apply the new one. It adds the image automation kinds, `Receiver` and `FluxReport`; `ArtifactGenerator` moved to its own API group; and the Deployments rule is now included instead of being a manual step.
 
@@ -147,8 +148,19 @@ It also creates a `Role` named `fluxcd-hass-controllers-reader` in the `flux-sys
 | **Namespace** | Namespace to monitor; leave empty for all namespaces | _(all namespaces)_ |
 | **Scan Interval** | Poll frequency in seconds (minimum 10, maximum 3600) | 60 |
 | **Label Selector** | Optional Kubernetes label selector, e.g. `app=myapp` | _(none)_ |
+| **Controller Namespace** | Namespace where the Flux controllers and the Flux Operator run. Controller entities and the Flux Report are read from here | `flux-system` |
 
 You can add the integration more than once — for example one entry per namespace or per label selector.
+
+### Changing settings later
+
+Open **Settings → Devices & Services → FluxCD** and click **Configure** on the entry to change the **Scan Interval**, **Namespace**, **Label Selector** or **Controller Namespace** without removing and re-adding the integration. Saving reloads the entry; entities and their history stay.
+
+- A namespace must be a valid Kubernetes namespace name (lowercase letters, digits and `-`); leave **Namespace** empty to watch all namespaces. The **Controller Namespace** cannot be empty. Spaces around any value are removed (the first setup form checks the same way).
+- If the entry had failed to set up (say the cluster was unreachable), saving the settings tries to set it up again.
+- A new **Label Selector** is checked against the cluster before it is saved: a selector the cluster rejects shows an error on the form. If Home Assistant has no permission to run the check, the selector is saved unchecked.
+- Two entries cannot watch the same cluster, namespace and label selector.
+- The **Access Mode** and **Kubeconfig Path** cannot be changed here; to connect differently, add a new entry.
 
 ### Troubleshooting
 
@@ -157,8 +169,8 @@ You can add the integration more than once — for example one entry per namespa
 | *No kubeconfig file was found* | The error names the exact path it looked for, including what `~` or `$VARS` expanded to — check that against where you actually put the file. Otherwise copy the file to `/config/kubeconfig` and use that. |
 | `~/.kube/config` doesn't work, but `/config/kubeconfig` does | Expected on HA OS, Supervised, and Container — see [Where to put the kubeconfig file](#where-to-put-the-kubeconfig-file). `~` resolves inside the Home Assistant container itself, which none of the file-access add-ons can reach. `/config/kubeconfig` is the reliable path on every install type. |
 | *Failed to connect to the Kubernetes cluster* | The kubeconfig was found but the cluster could not be reached. Check the API server URL, the certificate, and that the credentials have not expired. |
-| No **Flux Report** device | The Flux Operator keeps its report in its own namespace (`flux-system` by default). It only shows up when the **Namespace** field is empty or set to that namespace, and, with a **Label Selector**, when the report carries those labels. |
-| No controller entities | Apply the current `rbac.yaml` — it includes the `flux-system` Deployments `Role` — and check the service account in its `RoleBinding` ([Step 3](#step-3--apply-the-kubernetes-rbac)). |
+| No **Flux Report** device | The report is read from the **Controller Namespace** (`flux-system` by default), whatever **Namespace** and **Label Selector** are set. Check that the Flux Operator runs there and that `rbac.yaml` allows `fluxreports`. |
+| No controller entities | Apply the current `rbac.yaml` — it includes the `flux-system` Deployments `Role` — and check the service account in its `RoleBinding` ([Step 3](#step-3--apply-the-kubernetes-rbac)). If Flux runs in another namespace, set it as the **Controller Namespace** ([Changing settings later](#changing-settings-later)) and move the `Role` and `RoleBinding` there. |
 | A resource type is missing | Turn on debug logging (below) and look for that type. *"CRD is not available on this cluster"* means it is not installed: it is skipped and checked again every 10 minutes (`ArtifactGenerator` needs the optional `source-watcher` component; `ImageRepository`, `ImagePolicy` and `ImageUpdateAutomation` need the optional image controllers; `FluxInstance`, `ResourceSet`, `ResourceSetInputProvider` and `FluxReport` need the Flux Operator). A warning *"Failed to fetch … resources"* is usually missing permissions: re-apply the current `rbac.yaml`. A warning that the API versions *"could not be looked up"* means the cluster refused the version lookup; it is tried again on the next poll. If you set a **Namespace**, check that it exists. |
 
 Enable debug logging to see which kubeconfig file was chosen and which resources were fetched:
@@ -479,7 +491,7 @@ The webhook path (`status.webhookPath`) is not shown: it is made from the Receiv
 
 ### FluxReport
 
-The Flux Operator writes one cluster-wide report, named `flux`, in its own namespace (`flux-system` by default). It covers the whole cluster, whatever **Namespace** or **Label Selector** the integration is set to, but it only appears when those settings include it: leave **Namespace** empty or set it to the operator's namespace.
+The Flux Operator writes one cluster-wide report, named `flux`, in its own namespace (`flux-system` by default). It covers the whole cluster. The integration always reads it from the **Controller Namespace**, without the **Label Selector** (the operator creates the report without user labels), so it appears whatever **Namespace** the entry watches.
 
 **Primary attributes:**
 - `distribution_version` — Installed Flux version (e.g., `v2.10.2`)
@@ -504,7 +516,7 @@ See [Status Normalization](#status-normalization) for how the report's state is 
 
 ### ControllerComponent
 
-FluxCD controller Deployments (e.g., source-controller, kustomize-controller, and flux-operator when the Flux Operator is installed in `flux-system`) are monitored as `ControllerComponent` resources in the `controllers` category.
+FluxCD controller Deployments in the **Controller Namespace** (`flux-system` by default; e.g., source-controller, kustomize-controller, and flux-operator when the Flux Operator runs there) are monitored as `ControllerComponent` resources in the `controllers` category.
 
 **Primary attributes:**
 - `desired_replicas` — Expected number of replicas
@@ -536,7 +548,8 @@ The integration uses `kubernetes_asyncio.client.CustomObjectsApi` to explicitly 
 
 - **Namespaced queries**: `list_namespaced_custom_object(group, version, namespace, plural)`
 - **Cluster-wide queries**: `list_cluster_custom_object(group, version, plural)`
-- **Controller Deployments**: `AppsV1Api.list_namespaced_deployment(namespace="flux-system")`
+- **Controller Deployments**: `AppsV1Api.list_namespaced_deployment(namespace=<Controller Namespace>)`
+- **FluxReport**: always `list_namespaced_custom_object` in the **Controller Namespace**, without the label selector
 
 **Grouped fetch functions:**
 - `async_fetch_sources()` — Fetches all Source category resources
@@ -596,7 +609,7 @@ For controller Deployments, status is derived from replica counts and the Deploy
 
 ### Polling
 
-A single `DataUpdateCoordinator` polls all resource kinds on the configured interval. Results are organized by kind for efficient entity lookup.
+A single `DataUpdateCoordinator` polls all resource kinds on the configured interval. Results are organized by kind for efficient entity lookup. The coordinator is kept on the config entry (`entry.runtime_data`), and changing the settings with **Configure** reloads the entry.
 
 ## Lovelace Dashboard Examples
 
@@ -849,7 +862,7 @@ entities:
 > ```bash
 > kubectl get deployments -n flux-system
 > ```
-> Optional components such as `image-reflector-controller`, `image-automation-controller`, `source-watcher` and `flux-operator` only appear when they are installed (`flux-operator` only when it runs in `flux-system`).
+> Optional components such as `image-reflector-controller`, `image-automation-controller`, `source-watcher` and `flux-operator` only appear when they are installed (`flux-operator` only when it runs in the **Controller Namespace**). If Flux runs in another namespace, the device names and entity IDs start with that namespace instead of `flux-system`.
 
 ## Project Structure
 
@@ -858,7 +871,8 @@ custom_components/fluxcd_k8s/
 ├── __init__.py        # Integration setup and teardown
 ├── manifest.json      # Integration metadata and requirements
 ├── const.py           # Constants, CRD definitions, and category groupings
-├── config_flow.py     # Configuration UI flow
+├── config_flow.py     # Configuration UI flow and options flow (Configure)
+├── settings.py        # Entry settings: options over setup data, namespace checks
 ├── coordinator.py     # DataUpdateCoordinator for polling
 ├── api.py             # Kubernetes API client with grouped/per-type fetch functions
 ├── kubeconfig.py      # Kubeconfig path expansion and default-location discovery

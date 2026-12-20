@@ -201,7 +201,9 @@ class TestFluxCRDDefinitions:
         assert const.STATE_DEGRADED == "degraded"
 
     def test_controller_namespace(self):
+        assert const.DEFAULT_CONTROLLER_NAMESPACE == "flux-system"
         assert const.FLUX_CONTROLLER_NAMESPACE == "flux-system"
+        assert const.CONTROLLER_NAMESPACE_KINDS == frozenset({"FluxReport"})
 
     def test_controller_names(self):
         expected = {
