@@ -3,7 +3,7 @@
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-41BDF5.svg?style=for-the-badge)](https://github.com/hacs/integration)
 [![GitHub Release](https://img.shields.io/github/v/release/dawg-io/homeassistant-fluxcd?style=for-the-badge&color=green)](https://github.com/dawg-io/homeassistant-fluxcd/releases)
 [![License](https://img.shields.io/github/license/dawg-io/homeassistant-fluxcd?style=for-the-badge&color=green)](https://github.com/dawg-io/homeassistant-fluxcd/blob/main/LICENSE)
-![GitHub all releases](https://img.shields.io/github/downloads/dawg-io/homeassistant-fluxcd/total?style=for-the-badge&color=gray)
+[![Downloads](https://img.shields.io/github/downloads/dawg-io/homeassistant-fluxcd/total?style=for-the-badge&color=green&label=Downloads)](https://github.com/dawg-io/homeassistant-fluxcd/releases)
 ![Tracked Installs](https://img.shields.io/endpoint?url=https://analytics.home-assistant.io/api/badge_custom_integrations_json/fluxcd_k8s.json&style=for-the-badge&logo=home-assistant&label=Tracked%20Installs&color=gray)
 
 A custom Home Assistant integration that monitors **FluxCD resources in Kubernetes** using **kubernetes-asyncio**. It exposes FluxCD resource status as Home Assistant sensor entities, each appearing as its own top-level device in the HA device registry.
@@ -53,11 +53,13 @@ A custom Home Assistant integration that monitors **FluxCD resources in Kubernet
 
 #### Manual
 
-1. Copy the `custom_components/fluxcd_k8s` directory into your Home Assistant `custom_components` directory (next to `configuration.yaml`):
+1. Download `fluxcd_k8s.zip` from the [latest release](https://github.com/dawg-io/homeassistant-fluxcd/releases/latest)
+2. Delete any old `custom_components/fluxcd_k8s` folder, then unzip the file into a new `custom_components/fluxcd_k8s` folder in your Home Assistant config directory (next to `configuration.yaml`):
    ```bash
-   cp -r custom_components/fluxcd_k8s /path/to/homeassistant/custom_components/
+   rm -rf /path/to/homeassistant/custom_components/fluxcd_k8s
+   unzip fluxcd_k8s.zip -d /path/to/homeassistant/custom_components/fluxcd_k8s
    ```
-2. Restart Home Assistant
+3. Restart Home Assistant
 
 ### Step 2 — Choose how Home Assistant reaches your cluster
 
