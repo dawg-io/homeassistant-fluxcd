@@ -1923,6 +1923,17 @@ class TestFluxReportState:
         assert r.ready_status == "unknown"
         assert r.reason == ""
 
+    def test_sync_left_out_counts_as_no_sync(self):
+        """The operator writes a partial report without spec.sync when reading
+        the sync fails; that cannot be told apart from no sync, so the state
+        comes from the rest of the report."""
+        spec = _report_spec()
+        del spec["sync"]
+        spec["reconcilers"][0]["stats"]["failing"] = 1
+        r = _report(spec)
+        assert r.ready_status == "degraded"
+        assert r.extra_attributes["sync_ready"] is None
+
     def test_disabled_report_is_suspended(self):
         r = _report(annotations={"fluxcd.controlplane.io/reconcile": "disabled"})
         assert r.ready_status == "suspended"

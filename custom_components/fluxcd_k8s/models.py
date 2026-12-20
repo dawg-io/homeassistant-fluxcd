@@ -889,6 +889,8 @@ def _apply_flux_report_state(
     4. report incomplete (distribution status unknown, no components or no
        reconcilers) -> unknown
     5. a component not ready, or the cluster sync not ready -> not_ready
+       (the operator leaves spec.sync out both when no sync is set up and
+       when reading it failed, so a missing sync is not counted)
     6. resources failing -> degraded
     7. otherwise -> ready
     """

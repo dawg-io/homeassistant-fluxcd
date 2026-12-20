@@ -490,7 +490,7 @@ The Flux Operator writes one cluster-wide report, named `flux`, in its own names
 - `components_not_ready` — Names of the controllers that are not ready
 - `failing_resources` / `failing_kinds` — Number of failing Flux resources, and how many per kind (e.g., `Kustomization: 2`)
 - `suspended_resources` — Number of suspended Flux resources
-- `sync_id` / `sync_source` / `sync_path` / `sync_ready` / `sync_status` — The cluster sync set up by the FluxInstance (not set when there is none)
+- `sync_id` / `sync_source` / `sync_path` / `sync_ready` / `sync_status` — The cluster sync set up by the FluxInstance (not set when there is none, or when the operator could not read it)
 - `summary` — Human-readable summary (e.g., `"Flux v2.10.2: 6/6 components ready, 2 failing"`)
 
 **Diagnostic sensors:**
@@ -582,7 +582,7 @@ Flux sets `Ready` to `Unknown` while it works on a change, so `Ready: False` alw
 1. The `fluxcd.controlplane.io/reconcile: disabled` annotation → `suspended` (the report has stopped updating)
 2. `Ready` is not `True` → the rule above
 3. Flux is not installed → `not_ready`
-4. The operator could not collect part of the report (distribution status `Unknown`, no components or no reconcilers listed) → `unknown`. The report only covers what the operator could read
+4. The operator could not collect part of the report (distribution status `Unknown`, no components or no reconcilers listed) → `unknown`. The report only covers what the operator could read. One gap: when the operator fails to read the cluster sync, it leaves the sync out of the report, which looks the same as a cluster with no sync set up, so the state is worked out without it
 5. A controller is not ready, or the cluster sync is not ready → `not_ready`
 6. Some Flux resources are failing (`Ready: False`, not counting ones only waiting on a dependency) → `degraded`
 7. Otherwise → `ready`

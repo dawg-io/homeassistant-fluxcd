@@ -881,31 +881,32 @@ class TestRbacManifest:
     """rbac.yaml grants list on every kind the integration polls."""
 
     @staticmethod
-    def _rules() -> dict[str, set[str]]:
-        """Parse the ClusterRole rules into {apiGroup: {resources}} (no YAML lib)."""
+    def _rules() -> list[tuple[list[str], list[str], list[str]]]:
+        """Parse the ClusterRole into (apiGroups, resources, verbs) rules (no YAML lib)."""
         text = (Path(__file__).parent.parent / "rbac.yaml").read_text()
         cluster_role = text.split("kind: ClusterRole\n", 1)[1].split("\n---", 1)[0]
-        rules: dict[str, set[str]] = {}
+        rules: list[tuple[list[str], list[str], list[str]]] = []
         section = None
-        groups: list[str] = []
         for raw_line in cluster_role.splitlines():
             line = raw_line.strip()
             if line.startswith("- apiGroups:"):
-                section, groups = "groups", []
+                rules.append(([], [], []))
+                section = 0
             elif line == "resources:":
-                section = "resources"
+                section = 1
             elif line == "verbs:":
-                section = "verbs"
-            elif line.startswith("- ") and section == "groups":
-                groups.append(line[2:].strip())
-            elif line.startswith("- ") and section == "resources":
-                for group in groups:
-                    rules.setdefault(group, set()).add(line[2:].strip())
+                section = 2
+            elif line.startswith("- ") and rules and section is not None:
+                rules[-1][section].append(line[2:].strip())
         return rules
 
-    def test_every_polled_kind_is_granted(self):
+    def test_every_polled_kind_can_be_listed(self):
         from fluxcd_k8s.const import FLUX_RESOURCES
 
         rules = self._rules()
+        assert rules
         for crd in FLUX_RESOURCES:
-            assert crd["plural"] in rules.get(crd["group"], set()), crd["kind"]
+            assert any(
+                crd["group"] in groups and crd["plural"] in resources and "list" in verbs
+                for groups, resources, verbs in rules
+            ), crd["kind"]
