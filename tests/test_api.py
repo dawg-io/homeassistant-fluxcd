@@ -756,6 +756,8 @@ class TestAsyncInit:
         client_configuration.proxy = None
         client_configuration.proxy_headers = None
         client_configuration.client_side_validation = True
+        client_configuration.verify_ssl = True
+        client_configuration.disable_strict_ssl_verification = False
 
         captured = {}
 
@@ -774,6 +776,8 @@ class TestAsyncInit:
             "/ca.crt",
             "/tls.crt",
             "/tls.key",
+            True,
+            False,
         )
         hass.async_add_executor_job.assert_any_await(
             flux_client._get_kubernetes_asyncio_version
@@ -784,6 +788,38 @@ class TestAsyncInit:
         assert captured["user_agent_during_build"] == "OpenAPI-Generator/35.0.1/python"
         assert client_configuration.cert_file == "/tls.crt"
         assert client_configuration.key_file == "/tls.key"
+
+
+class TestSslContext:
+    """The SSL context follows the kubeconfig's TLS settings like the library does."""
+
+    def test_verifies_by_default(self):
+        import ssl
+
+        context = FluxKubernetesClient._create_ssl_context(None, None, None)
+        assert context.check_hostname is True
+        assert context.verify_mode == ssl.CERT_REQUIRED
+
+    def test_insecure_skip_tls_verify(self):
+        """insecure-skip-tls-verify: true (verify_ssl False) turns checks off."""
+        import ssl
+
+        context = FluxKubernetesClient._create_ssl_context(
+            None, None, None, verify_ssl=False
+        )
+        assert context.check_hostname is False
+        assert context.verify_mode == ssl.CERT_NONE
+
+    def test_disable_strict_ssl_verification(self):
+        import ssl
+
+        strict = FluxKubernetesClient._create_ssl_context(None, None, None)
+        relaxed = FluxKubernetesClient._create_ssl_context(
+            None, None, None, disable_strict_ssl_verification=True
+        )
+        assert not relaxed.verify_flags & ssl.VERIFY_X509_STRICT
+        # Python 3.13+ sets the strict flag by default; on older Pythons both lack it
+        assert relaxed.verify_flags == strict.verify_flags & ~ssl.VERIFY_X509_STRICT
 
 
 class TestNewKindFetchers:

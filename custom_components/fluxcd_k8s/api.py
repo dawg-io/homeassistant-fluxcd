@@ -151,12 +151,26 @@ class FluxKubernetesClient:
 
     @staticmethod
     def _create_ssl_context(
-        ca_cert: str | None, cert_file: str | None, key_file: str | None
+        ca_cert: str | None,
+        cert_file: str | None,
+        key_file: str | None,
+        verify_ssl: bool = True,
+        disable_strict_ssl_verification: bool = False,
     ) -> ssl.SSLContext:
-        """Create an SSL context, including optional client cert loading."""
+        """Create an SSL context, including optional client cert loading.
+
+        Mirrors kubernetes-asyncio's RESTClientObject: a kubeconfig with
+        ``insecure-skip-tls-verify: true`` sets ``verify_ssl`` to False, which
+        turns certificate and hostname checks off.
+        """
         ssl_context = ssl.create_default_context(cafile=ca_cert)
         if cert_file:
             ssl_context.load_cert_chain(cert_file, keyfile=key_file)
+        if not verify_ssl:
+            ssl_context.check_hostname = False
+            ssl_context.verify_mode = ssl.CERT_NONE
+        if disable_strict_ssl_verification:
+            ssl_context.verify_flags &= ~ssl.VERIFY_X509_STRICT
         return ssl_context
 
     async def _async_create_api_client(
@@ -169,6 +183,8 @@ class FluxKubernetesClient:
             configuration.ssl_ca_cert,
             configuration.cert_file,
             configuration.key_file,
+            bool(getattr(configuration, "verify_ssl", True)),
+            bool(getattr(configuration, "disable_strict_ssl_verification", False)),
         )
         if self.__class__._cached_user_agent is None:
             kubernetes_asyncio_version = await self._hass.async_add_executor_job(
@@ -217,7 +233,8 @@ class FluxKubernetesClient:
         rest_client.proxy_headers = configuration.proxy_headers
         rest_client.pool_manager = aiohttp.ClientSession(
             connector=connector,
-            trust_env=True,
+            # Configuration.trust_env exists from kubernetes-asyncio 37 on
+            trust_env=getattr(configuration, "trust_env", True),
             read_bufsize=KUBERNETES_CLIENT_READ_BUFFER_SIZE,
         )
 
