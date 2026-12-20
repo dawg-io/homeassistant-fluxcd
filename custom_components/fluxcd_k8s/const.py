@@ -249,6 +249,17 @@ STATE_SUSPENDED = "suspended"
 STATE_UNKNOWN = "unknown"
 STATE_DEGRADED = "degraded"
 
+# Every state the Status sensor can have (enum sensor options).  "unknown" is
+# not listed: the sensor reports no value then, which Home Assistant shows as
+# its own `unknown` state.
+STATUS_OPTIONS = [
+    STATE_READY,
+    STATE_NOT_READY,
+    STATE_PROGRESSING,
+    STATE_SUSPENDED,
+    STATE_DEGRADED,
+]
+
 # ---------------------------------------------------------------------------
 # FluxCD controller component definitions
 # These are Kubernetes Deployments in the controller namespace

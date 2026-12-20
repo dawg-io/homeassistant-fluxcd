@@ -5,14 +5,14 @@ from __future__ import annotations
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
-from homeassistant.components.sensor import SensorEntity
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, FLUX_RESOURCES, STATE_UNKNOWN
+from .const import DOMAIN, FLUX_RESOURCES, STATUS_OPTIONS
 from .coordinator import FluxCDCoordinator
 from .models import FluxResource, _get_condition_flag
 
@@ -378,6 +378,12 @@ class FluxCDResourceSensor(CoordinatorEntity[FluxCDCoordinator], SensorEntity):
     """
 
     _attr_has_entity_name = True
+    # A fixed list of states: the stored values are the plain state strings
+    # (ready, not_ready, ...); the UI shows the translated words from
+    # strings.json (entity.sensor.status.state).
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = list(STATUS_OPTIONS)
+    _attr_translation_key = "status"
 
     def __init__(
         self,
@@ -491,11 +497,16 @@ class FluxCDResourceSensor(CoordinatorEntity[FluxCDCoordinator], SensorEntity):
         return result
 
     @property
-    def native_value(self) -> str:
-        """Return the ready status of the FluxCD resource."""
+    def native_value(self) -> str | None:
+        """Return the ready status of the FluxCD resource.
+
+        None (shown by Home Assistant as `unknown`) when the resource is not
+        in the latest data or its status is unknown: an enum sensor may only
+        report one of its options.
+        """
         resource = self._find_resource()
-        if resource is None:
-            return STATE_UNKNOWN
+        if resource is None or resource.ready_status not in STATUS_OPTIONS:
+            return None
         return resource.ready_status
 
     @property
@@ -518,6 +529,10 @@ class FluxCDResourceSensor(CoordinatorEntity[FluxCDCoordinator], SensorEntity):
             "suspended": resource.suspend,
             "reason": resource.reason,
             "message": resource.message,
+            # When the Ready condition (Available for controllers) last changed
+            "ready_changed_at": resource.reconcile_time,
+            # Deprecated alias of ready_changed_at (same value; it was never
+            # the time of the last reconcile); to be removed in a later release
             "reconcile_time": resource.reconcile_time,
         }
 

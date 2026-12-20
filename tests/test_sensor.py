@@ -825,3 +825,71 @@ class TestReAddAfterRegistryRemoval:
 
         _, runs = self._run(self._Registry(deleted=[status]), checks=2, between=between)
         assert runs == [{status}, {status}]
+
+
+class TestEnumStatus:
+    """The Status sensor is an enum sensor; its state values did not change."""
+
+    def _sensor(self, resource, data=None):
+        from types import SimpleNamespace
+
+        coordinator = SimpleNamespace(data=data if data is not None else {resource.kind: [resource]})
+        entry = SimpleNamespace(entry_id=ENTRY_ID)
+        return FluxCDResourceSensor(coordinator, entry, resource)
+
+    def test_enum_device_class_and_options(self):
+        from fluxcd_k8s import const
+
+        sensor = self._sensor(_make_resource("Kustomization", "web"))
+        assert sensor._attr_device_class == "enum"
+        assert sensor._attr_options == ["ready", "not_ready", "progressing", "suspended", "degraded"]
+        assert sensor._attr_translation_key == "status"
+        assert sensor._attr_name == "Status"  # entity names unchanged
+        states = {v for k, v in vars(const).items() if k.startswith("STATE_")}
+        assert states - set(sensor._attr_options) == {"unknown"}
+
+    def test_unknown_is_no_value(self):
+        res = _make_resource("Kustomization", "web")  # no conditions -> unknown
+        assert res.ready_status == "unknown"
+        assert self._sensor(res).native_value is None
+
+    def test_missing_resource_is_no_value(self):
+        res = _make_resource("Kustomization", "web")
+        assert self._sensor(res, data={}).native_value is None
+
+    def test_state_values_unchanged(self):
+        raw = {
+            "metadata": {"name": "web", "namespace": "default"},
+            "spec": {},
+            "status": {"conditions": [{"type": "Ready", "status": "False"}]},
+        }
+        res = parse_flux_resource(raw, "Kustomization")
+        assert self._sensor(res).native_value == "not_ready"
+
+    def test_translations_cover_every_option(self):
+        import json
+        from pathlib import Path
+
+        base = Path(__file__).parent.parent / "custom_components" / "fluxcd_k8s"
+        for name in ("strings.json", "translations/en.json"):
+            states = json.loads((base / name).read_text())["entity"]["sensor"]["status"]["state"]
+            assert set(states) == {"ready", "not_ready", "progressing", "suspended", "degraded"}
+
+
+class TestReadyChangedAt:
+    def test_alias_and_new_name_hold_the_same_value(self):
+        from types import SimpleNamespace
+
+        raw = {
+            "metadata": {"name": "web", "namespace": "default"},
+            "spec": {},
+            "status": {"conditions": [{"type": "Ready", "status": "True", "lastTransitionTime": "2026-12-20T09:00:00Z"}]},
+        }
+        res = parse_flux_resource(raw, "Kustomization")
+        sensor = FluxCDResourceSensor(
+            SimpleNamespace(data={"Kustomization": [res]}), SimpleNamespace(entry_id=ENTRY_ID), res
+        )
+        sensor.hass = None
+        attrs = sensor.extra_state_attributes
+        assert attrs["ready_changed_at"] == "2026-12-20T09:00:00Z"
+        assert attrs["reconcile_time"] == "2026-12-20T09:00:00Z"

@@ -52,6 +52,8 @@ class FluxResource:
     conditions: list[FluxCondition] = field(default_factory=list)
     extra_attributes: dict[str, Any] = field(default_factory=dict)
     diagnostic_attributes: dict[str, Any] = field(default_factory=dict)
+    # metadata.generation: compared with observed_generation
+    generation: int | None = None
 
 
 def parse_conditions(status: dict[str, Any]) -> list[FluxCondition]:
@@ -113,6 +115,78 @@ def determine_ready_status(conditions: list[FluxCondition]) -> str:
     return STATE_UNKNOWN
 
 
+REASON_GENERATION_NOT_OBSERVED = "GenerationNotObserved"
+
+# Kinds whose status.artifact.lastUpdateTime says when the artifact last changed
+_ARTIFACT_KINDS = frozenset(
+    {"GitRepository", "HelmRepository", "HelmChart", "Bucket", "OCIRepository", "ExternalArtifact"}
+)
+# Kinds whose status.history[].lastReconciled records each reconciliation
+_RECONCILE_HISTORY_KINDS = frozenset({"Kustomization", "FluxInstance", "ResourceSet"})
+
+
+def _generation_not_observed(generation: Any, observed_generation: Any) -> bool:
+    """Return True if the controller has not yet reported on the latest spec.
+
+    Both values must be integers (bool excluded); otherwise nothing is known.
+    """
+    if not isinstance(generation, int) or isinstance(generation, bool):
+        return False
+    if not isinstance(observed_generation, int) or isinstance(observed_generation, bool):
+        return False
+    return observed_generation < generation
+
+
+def _apply_generation_rule(resource: FluxResource) -> None:
+    """Turn an otherwise-ready resource into progressing while its spec is new.
+
+    When metadata.generation is ahead of status.observedGeneration, the
+    controller has not finished with the latest spec, so the Ready status it
+    reports is about an older one.  Only a ready state is changed: failures
+    stay failures (Ready=False is not_ready, TJ 2026-12-20).
+    """
+    if resource.ready_status != STATE_READY:
+        return
+    if not _generation_not_observed(resource.generation, resource.observed_generation):
+        return
+    resource.ready_status = STATE_PROGRESSING
+    resource.reason = REASON_GENERATION_NOT_OBSERVED
+    resource.message = (
+        f"The spec changed (generation {resource.generation}); the controller "
+        f"has only reported on generation {resource.observed_generation}"
+    )
+
+
+def _latest_reconcile(status: dict[str, Any]) -> tuple[str, str]:
+    """Return (lastReconciled, lastReconciledStatus) of the newest history entry."""
+    newest: dict[str, Any] | None = None
+    for entry in status.get("history") or []:
+        if not isinstance(entry, dict) or not entry.get("lastReconciled"):
+            continue
+        # RFC 3339 times in the same zone (UTC "Z") sort as strings
+        if newest is None or str(entry["lastReconciled"]) > str(newest["lastReconciled"]):
+            newest = entry
+    if newest is None:
+        return "", ""
+    return str(newest["lastReconciled"]), str(newest.get("lastReconciledStatus") or "")
+
+
+def _time_attributes(kind: str, status: dict[str, Any]) -> dict[str, Any]:
+    """Per-kind times Flux records (empty values are dropped by the sensor)."""
+    attrs: dict[str, Any] = {}
+    if kind in _RECONCILE_HISTORY_KINDS:
+        last, last_status = _latest_reconcile(status)
+        attrs["last_reconciled"] = last
+        attrs["last_reconciled_status"] = last_status
+    elif kind == "HelmRelease":
+        history = _helm_release_history(status)
+        attrs["last_deployed"] = str(history[0].get("lastDeployed") or "") if history else ""
+    elif kind in _ARTIFACT_KINDS:
+        artifact = status.get("artifact") or {}
+        attrs["artifact_updated_at"] = str(artifact.get("lastUpdateTime") or "")
+    return attrs
+
+
 def _get_condition_flag(conditions: list[FluxCondition], cond_type: str) -> bool | None:
     """Return True/False when a named condition exists, or None when absent."""
     for cond in conditions:
@@ -160,7 +234,14 @@ def parse_flux_resource(
         suspend=spec.get("suspend", False),
         observed_generation=status.get("observedGeneration"),
         conditions=conditions,
+        generation=metadata.get("generation"),
     )
+
+    # A spec the controller has not reported on yet: not ready-for-sure.
+    # (Suspended stays suspended; the FluxReport's spec is written by the
+    # operator itself and has no observedGeneration.)
+    if not resource.suspend and kind != "FluxReport":
+        _apply_generation_rule(resource)
 
     # Parse kind-specific primary and diagnostic attributes
     parser = _KIND_ATTR_PARSERS.get(kind)
@@ -168,6 +249,9 @@ def parse_flux_resource(
         primary, diagnostic = parser(spec, status)
         resource.extra_attributes = primary
         resource.diagnostic_attributes = diagnostic
+
+    # When Flux last did something, per kind (attributes only)
+    resource.extra_attributes.update(_time_attributes(kind, status))
 
     # Flux Operator kinds carry their interval in an annotation, not the spec
     if kind == "ResourceSet":
@@ -1047,6 +1131,7 @@ def parse_controller_deployment(raw: dict[str, Any]) -> FluxResource:
     ready_replicas: int = status.get("readyReplicas") or 0
     available_replicas: int = status.get("availableReplicas") or 0
     observed_generation: int | None = status.get("observedGeneration")
+    generation: int | None = metadata.get("generation")
 
     raw_conditions: list[dict[str, Any]] = status.get("conditions", [])
 
@@ -1093,7 +1178,7 @@ def parse_controller_deployment(raw: dict[str, Any]) -> FluxResource:
     if image_tag:
         extra_attributes["version"] = image_tag
 
-    return FluxResource(
+    resource = FluxResource(
         kind="ControllerComponent",
         name=name,
         namespace=namespace,
@@ -1107,4 +1192,8 @@ def parse_controller_deployment(raw: dict[str, Any]) -> FluxResource:
         conditions=flux_conditions,
         extra_attributes=extra_attributes,
         diagnostic_attributes={},
+        generation=generation,
     )
+    # A rollout the Deployment controller has not picked up yet
+    _apply_generation_rule(resource)
+    return resource
