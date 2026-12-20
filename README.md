@@ -496,13 +496,13 @@ Show the ready state of several FluxCD resources at a glance:
 type: glance
 title: FluxCD Status
 entities:
-  - entity: sensor.flux_system_flux_system_status
+  - entity: sensor.flux_system_flux_system_kustomizations_status
     name: flux-system
-  - entity: sensor.flux_system_bitnami_status
+  - entity: sensor.flux_system_bitnami_helm_repositories_status
     name: bitnami
-  - entity: sensor.default_podinfo_status
+  - entity: sensor.default_podinfo_helm_releases_status
     name: podinfo
-  - entity: sensor.default_apps_status
+  - entity: sensor.default_apps_kustomizations_status
     name: apps
 ```
 
@@ -514,13 +514,13 @@ List deployment resources with their current state and key attributes:
 type: entities
 title: FluxCD Deployments
 entities:
-  - entity: sensor.flux_system_flux_system_status
+  - entity: sensor.flux_system_flux_system_kustomizations_status
     name: flux-system (Kustomization)
-  - entity: sensor.default_apps_status
+  - entity: sensor.default_apps_kustomizations_status
     name: apps (Kustomization)
-  - entity: sensor.default_podinfo_status
+  - entity: sensor.default_podinfo_helm_releases_status
     name: podinfo (HelmRelease)
-  - entity: sensor.flux_system_flux_status
+  - entity: sensor.flux_system_flux_flux_instances_status
     name: flux (FluxInstance)
 ```
 
@@ -532,10 +532,10 @@ Display a card only when one or more resources are in the `not_ready` state:
 type: entity-filter
 title: FluxCD Issues
 entities:
-  - sensor.flux_system_flux_system_status
-  - sensor.flux_system_bitnami_status
-  - sensor.default_apps_status
-  - sensor.default_podinfo_status
+  - sensor.flux_system_flux_system_kustomizations_status
+  - sensor.flux_system_bitnami_helm_repositories_status
+  - sensor.default_apps_kustomizations_status
+  - sensor.default_podinfo_helm_releases_status
 state_filter:
   - not_ready
 card:
@@ -552,26 +552,26 @@ Show a detailed alert card only when a specific resource is not ready:
 type: conditional
 conditions:
   - condition: state
-    entity: sensor.flux_system_flux_system_status
+    entity: sensor.flux_system_flux_system_kustomizations_status
     state: not_ready
 card:
   type: entities
   title: "⚠️ FluxCD Alert: flux-system/flux-system"
   entities:
-    - entity: sensor.flux_system_flux_system_status
+    - entity: sensor.flux_system_flux_system_kustomizations_status
       name: Status
     - type: attribute
-      entity: sensor.flux_system_flux_system_status
+      entity: sensor.flux_system_flux_system_kustomizations_status
       attribute: message
       name: Message
     - type: attribute
-      entity: sensor.flux_system_flux_system_status
+      entity: sensor.flux_system_flux_system_kustomizations_status
       attribute: reason
       name: Reason
     - type: attribute
-      entity: sensor.flux_system_flux_system_status
+      entity: sensor.flux_system_flux_system_kustomizations_status
       attribute: reconcile_time
-      name: Last Reconcile
+      name: Last status change
 ```
 
 ### Markdown Card — Formatted Status Table
@@ -584,10 +584,10 @@ title: FluxCD Summary
 content: |
   | Resource | Kind | Status |
   |----------|------|--------|
-  | flux-system/flux-system | Kustomization | {{ states('sensor.flux_system_flux_system_status') }} |
-  | flux-system/bitnami | HelmRepository | {{ states('sensor.flux_system_bitnami_status') }} |
-  | default/apps | Kustomization | {{ states('sensor.default_apps_status') }} |
-  | default/podinfo | HelmRelease | {{ states('sensor.default_podinfo_status') }} |
+  | flux-system/flux-system | Kustomization | {{ states('sensor.flux_system_flux_system_kustomizations_status') }} |
+  | flux-system/bitnami | HelmRepository | {{ states('sensor.flux_system_bitnami_helm_repositories_status') }} |
+  | default/apps | Kustomization | {{ states('sensor.default_apps_kustomizations_status') }} |
+  | default/podinfo | HelmRelease | {{ states('sensor.default_podinfo_helm_releases_status') }} |
 ```
 
 ### Entities Card — GitRepository with Revision
@@ -626,10 +626,10 @@ title: FluxCD Component Health
 content: >
   ## FluxCD Controllers {% set ns = namespace(all_ready=true) %} {% set
   resources = [
-    ('source-controller',       states('sensor.flux_system_source_controller_status')),
-    ('kustomize-controller',    states('sensor.flux_system_kustomize_controller_status')),
-    ('helm-controller',         states('sensor.flux_system_helm_controller_status')),
-    ('notification-controller', states('sensor.flux_system_notification_controller_status')),
+    ('source-controller',       states('sensor.flux_system_source_controller_flux_controller_status')),
+    ('kustomize-controller',    states('sensor.flux_system_kustomize_controller_flux_controller_status')),
+    ('helm-controller',         states('sensor.flux_system_helm_controller_flux_controller_status')),
+    ('notification-controller', states('sensor.flux_system_notification_controller_flux_controller_status')),
   ] %}
 
   | Controller | Status |
@@ -648,53 +648,53 @@ content: >
   controllers need attention{% endif %}
 ```
 
-For a card that shows **last reconcile time and error messages** for each controller, combine status and attribute rows in an entities card:
+For a card that shows **when each controller's status last changed and its message** (`reconcile_time` is the time the `Available` condition last changed for a controller, and the time the `Ready` condition last changed for a Flux resource), combine status and attribute rows in an entities card:
 
 ```yaml
 type: entities
 title: FluxCD Controllers
 entities:
-  - entity: sensor.flux_system_source_controller_status
+  - entity: sensor.flux_system_source_controller_flux_controller_status
     name: Source Controller
   - type: attribute
-    entity: sensor.flux_system_source_controller_status
+    entity: sensor.flux_system_source_controller_flux_controller_status
     attribute: reconcile_time
-    name: "  Last Reconcile"
+    name: "  Last status change"
   - type: attribute
-    entity: sensor.flux_system_source_controller_status
+    entity: sensor.flux_system_source_controller_flux_controller_status
     attribute: message
     name: "  Message"
   - type: divider
-  - entity: sensor.flux_system_kustomize_controller_status
+  - entity: sensor.flux_system_kustomize_controller_flux_controller_status
     name: Kustomize Controller
   - type: attribute
-    entity: sensor.flux_system_kustomize_controller_status
+    entity: sensor.flux_system_kustomize_controller_flux_controller_status
     attribute: reconcile_time
-    name: "  Last Reconcile"
+    name: "  Last status change"
   - type: attribute
-    entity: sensor.flux_system_kustomize_controller_status
+    entity: sensor.flux_system_kustomize_controller_flux_controller_status
     attribute: message
     name: "  Message"
   - type: divider
-  - entity: sensor.flux_system_helm_controller_status
+  - entity: sensor.flux_system_helm_controller_flux_controller_status
     name: Helm Controller
   - type: attribute
-    entity: sensor.flux_system_helm_controller_status
+    entity: sensor.flux_system_helm_controller_flux_controller_status
     attribute: reconcile_time
-    name: "  Last Reconcile"
+    name: "  Last status change"
   - type: attribute
-    entity: sensor.flux_system_helm_controller_status
+    entity: sensor.flux_system_helm_controller_flux_controller_status
     attribute: message
     name: "  Message"
   - type: divider
-  - entity: sensor.flux_system_notification_controller_status
+  - entity: sensor.flux_system_notification_controller_flux_controller_status
     name: Notification Controller
   - type: attribute
-    entity: sensor.flux_system_notification_controller_status
+    entity: sensor.flux_system_notification_controller_flux_controller_status
     attribute: reconcile_time
-    name: "  Last Reconcile"
+    name: "  Last status change"
   - type: attribute
-    entity: sensor.flux_system_notification_controller_status
+    entity: sensor.flux_system_notification_controller_flux_controller_status
     attribute: message
     name: "  Message"
 ```
@@ -705,20 +705,20 @@ To also show the overall **FluxInstance** status (Flux Operator distribution ver
 type: entities
 title: Flux Operator Instance
 entities:
-  - entity: sensor.flux_system_flux_status
+  - entity: sensor.flux_system_flux_flux_instances_status
     name: Flux Instance
   - type: attribute
-    entity: sensor.flux_system_flux_status
+    entity: sensor.flux_system_flux_flux_instances_status
     attribute: distribution_version
     name: Distribution Version
-  - entity: sensor.flux_system_flux_last_applied_revision
+  - entity: sensor.flux_system_flux_flux_instances_last_applied_revision
     name: Last Applied Revision
   - type: attribute
-    entity: sensor.flux_system_flux_status
+    entity: sensor.flux_system_flux_flux_instances_status
     attribute: reconcile_time
-    name: Last Reconcile
+    name: Last status change
   - type: attribute
-    entity: sensor.flux_system_flux_status
+    entity: sensor.flux_system_flux_flux_instances_status
     attribute: message
     name: Message
 ```
