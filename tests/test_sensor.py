@@ -722,7 +722,8 @@ class TestReAddAfterRegistryRemoval:
         def async_get_entity_id(self, platform, domain, unique_id):
             return f"sensor.{unique_id}" if unique_id in self.registered else None
 
-    def _run(self, registry):
+    def _run(self, registry, checks=1, pending=None, between=None):
+        """Run the check ``checks`` times; return the IDs and what each run added."""
         from types import SimpleNamespace
         from unittest.mock import patch
 
@@ -735,19 +736,31 @@ class TestReAddAfterRegistryRemoval:
         )
         ids = sensor._entity_unique_ids("e1", "Kustomization", "apps", "web")
         known = set(ids)
-        added: list = []
+        pending = {} if pending is None else pending
+        runs: list[set[str]] = []
         uid = property(lambda self: self._attr_unique_id)
         with (
             patch.object(sensor.FluxCDResourceSensor, "unique_id", uid, create=True),
             patch.object(sensor.FluxCDDiagnosticSensor, "unique_id", uid, create=True),
             patch.object(sensor.er, "async_get", return_value=registry),
         ):
-            sensor._async_check_new_entities(coordinator, entry, added.extend, known)
-        return ids, {e._attr_unique_id for e in added}
+            for n in range(checks):
+                added: list = []
+                sensor._async_check_new_entities(
+                    coordinator, entry, added.extend, known, pending
+                )
+                runs.append({e._attr_unique_id for e in added})
+                if between:
+                    between(n, registry)
+        if checks == 1:
+            return ids, runs[0]
+        return ids, runs
 
-    def test_deleted_entity_is_created_again(self):
-        status = _build_unique_id("e1", _make_resource("Kustomization", "web", "apps"))
-        ids, added = self._run(self._Registry(deleted=[status]))
+    def test_deleted_entities_are_created_again(self):
+        from fluxcd_k8s import sensor
+
+        ids = sensor._entity_unique_ids("e1", "Kustomization", "apps", "web")
+        _, added = self._run(self._Registry(deleted=ids))
         assert added == ids
 
     def test_registered_entity_is_left_alone(self):
@@ -759,3 +772,56 @@ class TestReAddAfterRegistryRemoval:
         """Not in the registry yet, and not deleted either: no second copy."""
         _, added = self._run(self._Registry())
         assert added == set()
+
+    def test_only_the_deleted_entity_is_created_again(self):
+        """Status deleted, diagnostics still registered: only the status comes back."""
+        status = _build_unique_id("e1", _make_resource("Kustomization", "web", "apps"))
+        from fluxcd_k8s import sensor
+
+        ids = sensor._entity_unique_ids("e1", "Kustomization", "apps", "web")
+        registry = self._Registry(registered=ids - {status}, deleted=[status])
+        _, added = self._run(registry)
+        assert added == {status}
+
+    def test_deleted_diagnostic_alone_is_created_again(self):
+        from fluxcd_k8s import sensor
+
+        ids = sensor._entity_unique_ids("e1", "Kustomization", "apps", "web")
+        diag = sorted(ids - {_build_unique_id("e1", _make_resource("Kustomization", "web", "apps"))})[0]
+        _, added = self._run(self._Registry(registered=ids - {diag}, deleted=[diag]))
+        assert added == {diag}
+
+    def test_queued_entity_is_not_queued_twice(self):
+        """The deleted record stays until Home Assistant registers it: one copy only."""
+        status = _build_unique_id("e1", _make_resource("Kustomization", "web", "apps"))
+        _, runs = self._run(self._Registry(deleted=[status]), checks=3)
+        assert runs == [{status}, set(), set()]
+
+    def test_registered_then_deleted_again_comes_back(self):
+        """Once registered the wait ends; a second removal is seen again."""
+        status = _build_unique_id("e1", _make_resource("Kustomization", "web", "apps"))
+        pending: dict = {}
+
+        def between(n, registry):
+            if n == 0:  # Home Assistant registers the queued entities
+                registry.registered |= {u for u in pending}
+                registry.deleted_entities.clear()
+            elif n == 1:  # the user deletes the status entity again
+                registry.registered.discard(status)
+                registry.deleted_entities[("sensor", DOMAIN, status)] = object()
+
+        _, runs = self._run(
+            self._Registry(deleted=[status]), checks=3, pending=pending, between=between
+        )
+        assert runs == [{status}, set(), {status}]
+
+    def test_deleted_again_before_registry_seen_comes_back(self):
+        """Registered and deleted again between two checks: a new record, so re-add."""
+        status = _build_unique_id("e1", _make_resource("Kustomization", "web", "apps"))
+
+        def between(n, registry):
+            if n == 0:
+                registry.deleted_entities[("sensor", DOMAIN, status)] = object()
+
+        _, runs = self._run(self._Registry(deleted=[status]), checks=2, between=between)
+        assert runs == [{status}, {status}]
