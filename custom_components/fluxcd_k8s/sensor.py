@@ -188,10 +188,19 @@ def _async_check_new_entities(
     if not coordinator.data:
         return
 
+    entity_reg = er.async_get(coordinator.hass) if getattr(coordinator, "hass", None) else None
     new_sensors: list[SensorEntity] = []
     for resources in coordinator.data.values():
         for resource in resources:
             unique_id = _build_unique_id(entry.entry_id, resource)
+            if unique_id in known_ids and _entity_was_deleted(entity_reg, unique_id):
+                # Removed some other way (by the user, or with its device by
+                # another path) and listed again: create its entities again.
+                known_ids.difference_update(
+                    _entity_unique_ids(
+                        entry.entry_id, resource.kind, resource.namespace, resource.name
+                    )
+                )
             if unique_id not in known_ids:
                 known_ids.add(unique_id)
                 new_sensors.append(
@@ -204,6 +213,21 @@ def _async_check_new_entities(
 
     if new_sensors:
         async_add_entities(new_sensors)
+
+
+def _entity_was_deleted(entity_reg: Any, unique_id: str) -> bool:
+    """Return True if the registry shows the status entity was removed.
+
+    Requires proof: the entity is gone from the registry AND listed among its
+    deleted entities (Home Assistant 2024.9 and later keep both), so an entity
+    that is still being added is never mistaken for a removed one.
+    """
+    if entity_reg is None:
+        return False
+    if entity_reg.async_get_entity_id("sensor", DOMAIN, unique_id) is not None:
+        return False
+    deleted = getattr(entity_reg, "deleted_entities", None) or {}
+    return ("sensor", DOMAIN, unique_id) in deleted
 
 
 def _entity_unique_ids(entry_id: str, kind: str, namespace: str, name: str) -> set[str]:

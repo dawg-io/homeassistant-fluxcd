@@ -138,3 +138,18 @@ class TestManualRemoval:
 
     def test_other_devices_allowed(self):
         assert stale.check_manual_removal(ENTRY, frozenset({(DOMAIN, ENTRY)}), self._data()) == (True, None)
+
+
+class TestDeviceConfigEntries:
+    def test_new_ha_single_entry(self):
+        device = SimpleNamespace(config_entry_id="e1", is_composite_device=False)
+        # no config_entries attribute is touched (it is a deprecated shim there)
+        assert stale.device_config_entries(device) == frozenset({"e1"})
+
+    def test_old_ha_set(self):
+        device = SimpleNamespace(config_entries={"e1", "e2"})
+        assert stale.device_config_entries(device) == frozenset({"e1", "e2"})
+
+    def test_composite_device_uses_all_entries(self):
+        device = SimpleNamespace(config_entry_id="e1", is_composite_device=True, config_entries={"e1", "e2"})
+        assert stale.device_config_entries(device) == frozenset({"e1", "e2"})

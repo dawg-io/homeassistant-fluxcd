@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import Any
 
 from .const import DOMAIN, FLUX_RESOURCES
 
@@ -40,6 +41,19 @@ class DeviceRef:
     id: str
     identifiers: frozenset[tuple[str, str]]
     config_entries: frozenset[str]
+
+
+def device_config_entries(device: Any) -> frozenset[str]:
+    """Return the config entries a device belongs to, on old and new HA.
+
+    Newer Home Assistant gives a device one ``config_entry_id`` and keeps
+    ``config_entries`` only as a deprecated shim (it logs, and goes away in
+    2027.10); older releases only have ``config_entries``.
+    """
+    entry_id = getattr(device, "config_entry_id", None)
+    if isinstance(entry_id, str) and not getattr(device, "is_composite_device", False):
+        return frozenset({entry_id})
+    return frozenset(device.config_entries)
 
 
 def resource_key(entry_id: str, identifiers: Iterable[tuple[str, str]]) -> ResourceKey | None:

@@ -709,3 +709,53 @@ class TestRemovedResourcesAreForgotten:
             sensor._async_check_new_entities(coordinator, entry, added.extend, known)
             assert {e._attr_unique_id for e in added} == first
             assert coordinator.removed_keys == set()
+
+
+class TestReAddAfterRegistryRemoval:
+    """Entities removed outside this integration's own paths come back too."""
+
+    class _Registry:
+        def __init__(self, registered=(), deleted=()):
+            self.registered = set(registered)
+            self.deleted_entities = {("sensor", DOMAIN, uid): object() for uid in deleted}
+
+        def async_get_entity_id(self, platform, domain, unique_id):
+            return f"sensor.{unique_id}" if unique_id in self.registered else None
+
+    def _run(self, registry):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from fluxcd_k8s import sensor
+
+        resource = _make_resource("Kustomization", "web", "apps")
+        entry = SimpleNamespace(entry_id="e1")
+        coordinator = SimpleNamespace(
+            data={"Kustomization": [resource]}, removed_keys=set(), hass=object()
+        )
+        ids = sensor._entity_unique_ids("e1", "Kustomization", "apps", "web")
+        known = set(ids)
+        added: list = []
+        uid = property(lambda self: self._attr_unique_id)
+        with (
+            patch.object(sensor.FluxCDResourceSensor, "unique_id", uid, create=True),
+            patch.object(sensor.FluxCDDiagnosticSensor, "unique_id", uid, create=True),
+            patch.object(sensor.er, "async_get", return_value=registry),
+        ):
+            sensor._async_check_new_entities(coordinator, entry, added.extend, known)
+        return ids, {e._attr_unique_id for e in added}
+
+    def test_deleted_entity_is_created_again(self):
+        status = _build_unique_id("e1", _make_resource("Kustomization", "web", "apps"))
+        ids, added = self._run(self._Registry(deleted=[status]))
+        assert added == ids
+
+    def test_registered_entity_is_left_alone(self):
+        status = _build_unique_id("e1", _make_resource("Kustomization", "web", "apps"))
+        _, added = self._run(self._Registry(registered=[status], deleted=[status]))
+        assert added == set()
+
+    def test_entity_still_being_added_is_not_duplicated(self):
+        """Not in the registry yet, and not deleted either: no second copy."""
+        _, added = self._run(self._Registry())
+        assert added == set()

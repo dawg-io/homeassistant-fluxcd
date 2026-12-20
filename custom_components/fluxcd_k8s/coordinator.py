@@ -16,7 +16,7 @@ from homeassistant.helpers.update_coordinator import (
 from .api import FluxKubernetesClient
 from .const import DOMAIN
 from .models import FluxResource
-from .stale import DeviceRef, ResourceKey, StaleDeviceTracker
+from .stale import DeviceRef, ResourceKey, StaleDeviceTracker, device_config_entries
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -95,7 +95,7 @@ class FluxCDCoordinator(DataUpdateCoordinator[dict[str, list[FluxResource]]]):
             DeviceRef(
                 id=device.id,
                 identifiers=frozenset(device.identifiers),
-                config_entries=frozenset(device.config_entries),
+                config_entries=device_config_entries(device),
             )
             for device in dr.async_entries_for_config_entry(
                 device_reg, self.entry.entry_id
