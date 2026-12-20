@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 from .const import (
@@ -157,15 +158,36 @@ def _apply_generation_rule(resource: FluxResource) -> None:
     )
 
 
+def _parse_time(value: Any) -> datetime | None:
+    """Parse an RFC 3339 time (any offset, any fraction); None if it is not one."""
+    if not isinstance(value, str) or not value:
+        return None
+    text = value.strip()
+    if text[-1:] in ("Z", "z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
 def _latest_reconcile(status: dict[str, Any]) -> tuple[str, str]:
-    """Return (lastReconciled, lastReconciledStatus) of the newest history entry."""
+    """Return (lastReconciled, lastReconciledStatus) of the newest history entry.
+
+    Times are compared as instants, not strings: fractions of a second and
+    offsets other than Z would sort wrongly as text.
+    """
     newest: dict[str, Any] | None = None
+    newest_at: datetime | None = None
     for entry in status.get("history") or []:
-        if not isinstance(entry, dict) or not entry.get("lastReconciled"):
+        if not isinstance(entry, dict):
             continue
-        # RFC 3339 times in the same zone (UTC "Z") sort as strings
-        if newest is None or str(entry["lastReconciled"]) > str(newest["lastReconciled"]):
-            newest = entry
+        at = _parse_time(entry.get("lastReconciled"))
+        if at is None:
+            continue
+        if newest_at is None or at > newest_at:
+            newest, newest_at = entry, at
     if newest is None:
         return "", ""
     return str(newest["lastReconciled"]), str(newest.get("lastReconciledStatus") or "")

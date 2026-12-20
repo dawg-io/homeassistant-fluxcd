@@ -102,6 +102,71 @@ class TestDeviceDiagnostics:
         assert diagnostics.build_device_diagnostics(entry, coordinator, {(DOMAIN, ENTRY)}) == {"resource": None}
 
 
+DIGEST = 'Digest username="deploy", realm="git", nonce="n0nce", response="6629fae49393a05397450978507c4ef1"'
+
+
+def _leaky_setup():
+    """A resource message with a Digest credential and the kubeconfig path in it."""
+    entry, coordinator, res = _setup()
+    res.message = (
+        f"auth failed: Authorization: {DIGEST}\n"
+        f"retry with {DIGEST}\n"
+        "could not read /home/tj/.kube/config: permission denied"
+    )
+    coordinator.last_exception = OSError(
+        "Cannot connect to host 10.20.30.40:6443 using /home/tj/.kube/config"
+    )
+    return entry, coordinator, res
+
+
+class TestFreeTextLeaks:
+    """Both endpoints: whole Digest values and the kubeconfig path are removed."""
+
+    def _check(self, result):
+        text = json.dumps(result)
+        for leak in ("6629fae4", "n0nce", 'username=\\"deploy', "/home/tj", "10.20.30.40"):
+            assert leak not in text, leak
+        return text
+
+    def test_entry(self):
+        entry, coordinator, _ = _leaky_setup()
+        result = diagnostics.build_entry_diagnostics(entry, coordinator, "0.3.0", "37.3.0")
+        self._check(result)
+        assert result["coordinator"]["last_error"] == {"type": "OSError"}
+        assert "permission denied" in result["resources"][0]["message"]
+
+    def test_device(self):
+        entry, coordinator, _ = _leaky_setup()
+        identifiers = {(DOMAIN, f"{ENTRY}_GitRepository_flux-system_app")}
+        result = diagnostics.build_device_diagnostics(entry, coordinator, identifiers)
+        self._check(result)
+
+    def test_expanded_path_from_options(self, monkeypatch):
+        monkeypatch.setenv("KCFG_DIR", "/srv/private-kube")
+        entry, coordinator, res = _setup()
+        entry.options = {"kubeconfig_path": "$KCFG_DIR/config"}
+        res.message = "open /srv/private-kube/config: no such file"
+        result = diagnostics.build_entry_diagnostics(entry, coordinator, None, None)
+        assert "/srv/private-kube" not in json.dumps(result)
+
+
+class TestErrorSummary:
+    def test_none(self):
+        assert diagnostics._error_summary(None) is None
+
+    def test_http_status_from_cause(self):
+        cause = Exception("Unauthorized: token abc")
+        cause.status = 401
+        try:
+            try:
+                raise cause
+            except Exception as err:
+                raise RuntimeError("Error fetching data: https://10.0.0.1:6443") from err
+        except RuntimeError as exc:
+            summary = diagnostics._error_summary(exc)
+        assert summary == {"type": "RuntimeError", "cause": "Exception", "http_status": 401}
+
+
 class TestScrub:
     @pytest.mark.parametrize(
         ("text", "kept"),
@@ -109,6 +174,8 @@ class TestScrub:
             ("failed to clone 'https://user:pw@github.com/org/repo.git'", "github.com/org/repo.git"),
             ("https://s3.example.com/o?X-Amz-Signature=abc&X-Amz-Credential=def", "https://s3.example.com/o?"),
             ("Authorization: Bearer abcdefgh12345678", "Authorization"),
+            ('Authorization: Digest username="u", response="abcdefgh12345678"', "Authorization"),
+            ("WWW: Negotiate YIIabcdefgh12345678", "Negotiate"),
             ("token=abc password: def \"secret\": \"ghi\" api_key=jkl", "token="),
         ],
     )

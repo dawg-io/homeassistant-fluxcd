@@ -2037,6 +2037,36 @@ class TestTimeAttributes:
         assert attrs["last_reconciled"] == "2026-12-20T12:00:00Z"
         assert attrs["last_reconciled_status"] == "HealthCheckFailed"
 
+    def _newest(self, *times):
+        raw = _make_raw_resource(
+            kind="Kustomization",
+            conditions=[_make_condition()],
+            status_extra={"history": [
+                {"digest": str(i), "lastReconciled": t, "lastReconciledStatus": f"S{i}"}
+                for i, t in enumerate(times)
+            ]},
+        )
+        attrs = parse_flux_resource(raw, "Kustomization").extra_attributes
+        return attrs["last_reconciled"], attrs["last_reconciled_status"]
+
+    def test_fraction_of_a_second_is_later(self):
+        """As text, ...00Z sorts after ...00.5Z; as times it is earlier."""
+        assert self._newest("2026-01-01T00:00:00.5Z", "2026-01-01T00:00:00Z") == (
+            "2026-01-01T00:00:00.5Z",
+            "S0",
+        )
+
+    def test_offsets_are_compared_as_instants(self):
+        # 11:00+02:00 is 09:00Z, earlier than 10:00Z
+        assert self._newest("2026-12-20T11:00:00+02:00", "2026-12-20T10:00:00Z") == (
+            "2026-12-20T10:00:00Z",
+            "S1",
+        )
+
+    def test_unparsable_times_are_skipped(self):
+        assert self._newest("not a time", "2026-12-20T10:00:00Z", "") == ("2026-12-20T10:00:00Z", "S1")
+        assert self._newest("garbage") == ("", "")
+
     def test_no_history(self):
         attrs = parse_flux_resource(_make_raw_resource(kind="ResourceSet"), "ResourceSet").extra_attributes
         assert attrs["last_reconciled"] == ""
