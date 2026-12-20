@@ -614,8 +614,8 @@ For controller Deployments, status is derived from replica counts and the Deploy
 
 When a resource is deleted from the cluster, its device and all its entities are removed from Home Assistant, so nothing is left behind as `unknown`.
 
-- The integration only removes a device when it has proof: the cluster must have listed that resource type **completely** (the request succeeded and every item could be read) on **three polls** that all lacked the resource — about three minutes at the default 60-second interval. A resource that Flux deletes and recreates in that time keeps its device.
-- A poll that could not read the type (no permission, a timeout, the CRD not installed or not found, an item that failed to parse) counts neither way. That is why the devices of a resource type you **uninstall** (say the image automation controllers) stay until you delete them yourself.
+- The integration only removes a device when it has proof: the cluster must have listed that resource type **completely** (the request succeeded and every item could be read) on **three polls in a row** that all lacked the resource — about three minutes at the default 60-second interval. A resource that Flux deletes and recreates in that time keeps its device.
+- A poll that could not read the whole type (no permission, a timeout, the CRD not installed or not found, a list cut short, an item that failed to parse) never counts toward removal. If the resource still shows up in a partly read list, it is still there, so the count starts over. That is why the devices of a resource type you **uninstall** (say the image automation controllers) stay until you delete them yourself.
 - To delete a device by hand, open it under **Settings → Devices & Services → FluxCD** and choose **Delete**. That is refused only while the resource is still listed; if it does still exist, the device simply comes back on a later poll.
 - If a deleted resource comes back, its device and entities are created again, with the same unique IDs (and normally the same entity IDs).
 
