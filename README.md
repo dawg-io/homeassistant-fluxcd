@@ -584,7 +584,7 @@ Flux sets `Ready` to `Unknown` while it works on a change, so `Ready: False` alw
 3. Flux is not installed → `not_ready`
 4. The operator could not collect part of the report (distribution status `Unknown`, no components or no reconcilers listed) → `unknown`. The report only covers what the operator could read. One gap: when the operator fails to read the cluster sync, it leaves the sync out of the report, which looks the same as a cluster with no sync set up, so the state is worked out without it
 5. A controller is not ready, or the cluster sync is not ready → `not_ready`
-6. Some Flux resources are failing (`Ready: False`, not counting ones only waiting on a dependency) → `degraded`
+6. Some Flux resources are failing (`Ready: False`, not counting suspended ones or ones only waiting on a dependency) → `degraded`
 7. Otherwise → `ready`
 
 When the report's contents set the state, `reason` says why (`DistributionNotInstalled`, `ReportIncomplete`, `ComponentsNotReady`, `SyncNotReady`, `FailingResources`) and `message` gives the details.
