@@ -161,6 +161,7 @@ Open **Settings → Devices & Services → FluxCD** and click **Configure** on t
 - A new **Label Selector** is checked against the cluster before it is saved: a selector the cluster rejects shows an error on the form. If Home Assistant has no permission to run the check, the selector is saved unchecked.
 - Two entries cannot watch the same cluster, namespace and label selector.
 - The **Access Mode** and **Kubeconfig Path** cannot be changed here; to connect differently, add a new entry.
+- Narrowing the **Namespace** or **Label Selector** (or moving the **Controller Namespace**) removes the devices of resources that are no longer watched, a few polls after saving (see [Deleted resources](#deleted-resources)).
 
 ### Troubleshooting
 
@@ -187,7 +188,7 @@ logger:
 
 - **Async-first design** using `kubernetes-asyncio`
 - **DataUpdateCoordinator** for efficient polling
-- **Config flow** for easy UI-based setup
+- **Config flow** for easy UI-based setup, and an **options flow** to change it
 - Monitors **17 FluxCD CRD resource types** across Sources, Deployments, Automation and the Flux Operator's cluster report
 - **Controller monitoring** — monitors FluxCD controller Deployments (source-controller, kustomize-controller, helm-controller, notification-controller, image-reflector-controller, image-automation-controller, source-watcher, flux-operator)
 - **Follows the API version your cluster serves** — if a resource is not served at the version this integration expects, it asks the cluster which version to use
@@ -195,6 +196,8 @@ logger:
 - **Namespace scoping** — monitor a single namespace or all namespaces
 - **Label selector** filtering for targeted monitoring
 - **Configurable scan interval**
+- **Settings can change later** with the **Configure** button
+- **Deleted resources are cleaned up** — their devices and entities go away instead of staying `unknown`
 - **Grouped and per-resource-type fetch functions** for flexible querying
 
 ## Companion Lovelace Card
@@ -607,6 +610,15 @@ Relationship attributes (`source_entity_id`, `chart_entity_id`, …) are left ou
 
 For controller Deployments, status is derived from replica counts and the Deployment's `Available`/`Progressing` conditions.
 
+### Deleted resources
+
+When a resource is deleted from the cluster, its device and all its entities are removed from Home Assistant, so nothing is left behind as `unknown`.
+
+- The integration only removes a device when it has proof: the cluster must have listed that resource type **completely** (the request succeeded and every item could be read) on **three polls in a row** that all lacked the resource — about three minutes at the default 60-second interval. A resource that Flux deletes and recreates in that time keeps its device.
+- A poll that could not read the whole type (no permission, a timeout, the CRD not installed or not found, a list cut short, an item that failed to parse) never counts toward removal. If the resource still shows up in a partly read list, it is still there, so the count starts over. That is why the devices of a resource type you **uninstall** (say the image automation controllers) stay until you delete them yourself.
+- To delete a device by hand, open it under **Settings → Devices & Services → FluxCD** and choose **Delete**. That is refused only while the resource is still listed; if it does still exist, the device simply comes back on a later poll.
+- If a deleted resource comes back, its device and entities are created again, with the same unique IDs (and normally the same entity IDs).
+
 ### Polling
 
 A single `DataUpdateCoordinator` polls all resource kinds on the configured interval. Results are organized by kind for efficient entity lookup. The coordinator is kept on the config entry (`entry.runtime_data`), and changing the settings with **Configure** reloads the entry.
@@ -873,6 +885,7 @@ custom_components/fluxcd_k8s/
 ├── const.py           # Constants, CRD definitions, and category groupings
 ├── config_flow.py     # Configuration UI flow and options flow (Configure)
 ├── settings.py        # Entry settings: options over setup data, namespace checks
+├── stale.py           # Which devices to remove after their resource was deleted
 ├── coordinator.py     # DataUpdateCoordinator for polling
 ├── api.py             # Kubernetes API client with grouped/per-type fetch functions
 ├── kubeconfig.py      # Kubeconfig path expansion and default-location discovery

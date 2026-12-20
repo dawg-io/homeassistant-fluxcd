@@ -103,6 +103,10 @@ class FluxKubernetesClient:
         self._discovery_warned: set[tuple[str, str]] = set()
         # API group -> served versions, fetched at most once per poll
         self._api_groups: dict[str, list[str]] | None = None
+        # Kinds read completely during the poll in progress, and during the
+        # last finished poll (see complete_kinds)
+        self._poll_complete: set[str] = set()
+        self._complete_kinds: frozenset[str] = frozenset()
 
     async def async_init(self) -> None:
         """Initialize the Kubernetes API client.
@@ -325,6 +329,19 @@ class FluxKubernetesClient:
     # Main entry point
     # ------------------------------------------------------------------
 
+    @property
+    def complete_kinds(self) -> frozenset[str]:
+        """Kinds the last full poll read completely.
+
+        A kind is complete only when its list call succeeded, the answer was
+        not cut short (no continue token) and every item parsed; for
+        ControllerComponent, when the Deployments list succeeded and every
+        controller Deployment parsed.  A kind that is not installed, could not
+        be looked up, or failed in any way is not complete: its absence from
+        the results says nothing about whether its resources still exist.
+        """
+        return self._complete_kinds
+
     async def async_get_all_flux_resources(self) -> list[FluxResource]:
         """Fetch all FluxCD resources from the Kubernetes cluster.
 
@@ -340,6 +357,7 @@ class FluxKubernetesClient:
         custom_api = CustomObjectsApi(self._api_client)
         all_resources: list[FluxResource] = []
         self._api_groups = None
+        self._poll_complete = set()
 
         for flux_crd in FLUX_RESOURCES:
             try:
@@ -354,6 +372,7 @@ class FluxKubernetesClient:
         # Also fetch FluxCD controller deployments
         all_resources.extend(await self.async_get_flux_controllers())
 
+        self._complete_kinds = frozenset(self._poll_complete)
         return all_resources
 
     # ------------------------------------------------------------------
@@ -462,6 +481,7 @@ class FluxKubernetesClient:
             response = await apps_api.list_namespaced_deployment(
                 namespace=self._controller_namespace
             )
+            complete = not getattr(response.metadata, "_continue", None)
             for deployment in response.items:
                 dep_name = deployment.metadata.name if deployment.metadata else ""
                 if dep_name not in FLUX_CONTROLLER_NAMES:
@@ -470,11 +490,14 @@ class FluxKubernetesClient:
                     raw = self._api_client.sanitize_for_serialization(deployment)
                     results.append(parse_controller_deployment(raw))
                 except Exception:
+                    complete = False
                     _LOGGER.warning(
                         "Failed to parse controller deployment: %s",
                         dep_name,
                         exc_info=True,
                     )
+            if complete:
+                self._poll_complete.add("ControllerComponent")
         except Exception:
             _LOGGER.warning(
                 "Failed to fetch FluxCD controller components, skipping",
@@ -716,10 +739,14 @@ class FluxKubernetesClient:
 
         items: list[dict[str, Any]] = response.get("items", [])
         resources: list[FluxResource] = []
+        # A continue token means the server cut the list short (the
+        # integration never asks for pages, so this should not happen)
+        complete = not (response.get("metadata") or {}).get("continue")
         for item in items:
             try:
                 resources.append(parse_flux_resource(item, kind, category))
             except Exception:
+                complete = False
                 _LOGGER.warning(
                     "Failed to parse %s resource: %s",
                     kind,
@@ -727,5 +754,7 @@ class FluxKubernetesClient:
                     exc_info=True,
                 )
 
+        if complete:
+            self._poll_complete.add(kind)
         _LOGGER.debug("Fetched %d %s resources", len(resources), kind)
         return resources
