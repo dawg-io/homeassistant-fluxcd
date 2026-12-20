@@ -4,7 +4,6 @@
 [![GitHub Release](https://img.shields.io/github/v/release/dawg-io/homeassistant-fluxcd?style=for-the-badge&color=green)](https://github.com/dawg-io/homeassistant-fluxcd/releases)
 [![License](https://img.shields.io/github/license/dawg-io/homeassistant-fluxcd?style=for-the-badge&color=green)](https://github.com/dawg-io/homeassistant-fluxcd/blob/main/LICENSE)
 [![Downloads](https://img.shields.io/github/downloads/dawg-io/homeassistant-fluxcd/total?style=for-the-badge&color=green&label=Downloads)](https://github.com/dawg-io/homeassistant-fluxcd/releases)
-![Tracked Installs](https://img.shields.io/endpoint?url=https://analytics.home-assistant.io/api/badge_custom_integrations_json/fluxcd_k8s.json&style=for-the-badge&logo=home-assistant&label=Tracked%20Installs&color=gray)
 
 A custom Home Assistant integration that monitors **FluxCD resources in Kubernetes** using **kubernetes-asyncio**. It exposes FluxCD resource status as Home Assistant sensor entities, each appearing as its own top-level device in the HA device registry.
 
