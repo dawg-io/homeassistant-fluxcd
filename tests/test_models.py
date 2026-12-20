@@ -133,17 +133,74 @@ class TestDetermineReadyStatus:
         assert determine_ready_status(conds) == "progressing"
 
     def test_not_ready_with_reconciling(self):
-        """Ready=False but Reconciling=True should return progressing."""
+        """Ready=False wins over Reconciling=True: a failure is not progress."""
         conds = [
             FluxCondition("Ready", "False", "", "", ""),
             FluxCondition("Reconciling", "True", "", "", ""),
         ]
+        assert determine_ready_status(conds) == "not_ready"
+
+    def test_failing_kustomization_that_flux_keeps_retrying(self):
+        """kustomize-controller: Ready=False + Reconciling=ProgressingWithRetry."""
+        conds = [
+            FluxCondition("Reconciling", "True", "ProgressingWithRetry", "", ""),
+            FluxCondition("Ready", "False", "BuildFailed", "kustomize build failed", ""),
+        ]
+        assert determine_ready_status(conds) == "not_ready"
+
+    def test_failing_source_during_a_retry_attempt(self):
+        """source-controller: the failure stays while a new attempt is running."""
+        conds = [
+            FluxCondition("Reconciling", "True", "Progressing", "", ""),
+            FluxCondition("Ready", "False", "GitOperationFailed", "", ""),
+            FluxCondition("FetchFailed", "True", "GitOperationFailed", "", ""),
+        ]
+        assert determine_ready_status(conds) == "not_ready"
+
+    def test_failing_helm_release_with_retries_left(self):
+        """helm-controller: Ready=False + Reconciling=ProgressingWithRetry."""
+        conds = [
+            FluxCondition("Reconciling", "True", "ProgressingWithRetry", "", ""),
+            FluxCondition("Ready", "False", "InstallFailed", "", ""),
+            FluxCondition("Released", "False", "InstallFailed", "", ""),
+        ]
+        assert determine_ready_status(conds) == "not_ready"
+
+    def test_reconciling_with_ready_unknown_is_progressing(self):
+        """Controllers set Ready=Unknown while a reconciliation is running."""
+        conds = [
+            FluxCondition("Reconciling", "True", "Progressing", "", ""),
+            FluxCondition("Ready", "Unknown", "Progressing", "", ""),
+        ]
         assert determine_ready_status(conds) == "progressing"
 
-    def test_no_ready_condition_no_reconciling(self):
-        """No Ready and no Reconciling condition should return unknown."""
-        conds = [FluxCondition("Stalled", "True", "", "", "")]
+    def test_flux_operator_reconciling(self):
+        """Flux Operator kinds use the same Ready/Reconciling pair."""
+        conds = [
+            FluxCondition("Reconciling", "True", "Progressing", "", ""),
+            FluxCondition("Ready", "Unknown", "Progressing", "Reconciling", ""),
+        ]
+        assert determine_ready_status(conds) == "progressing"
+
+    def test_flux_operator_failed(self):
+        conds = [FluxCondition("Ready", "False", "ReconciliationFailed", "", "")]
+        assert determine_ready_status(conds) == "not_ready"
+
+    def test_stalled_without_ready_is_not_ready(self):
+        """Stalled=True means the controller gave up until the object changes."""
+        conds = [FluxCondition("Stalled", "True", "InvalidCELExpression", "", "")]
+        assert determine_ready_status(conds) == "not_ready"
+
+    def test_stalled_false_is_ignored(self):
+        conds = [FluxCondition("Stalled", "False", "", "", "")]
         assert determine_ready_status(conds) == "unknown"
+
+    def test_ready_wins_over_reconciling(self):
+        conds = [
+            FluxCondition("Ready", "True", "", "", ""),
+            FluxCondition("Reconciling", "True", "", "", ""),
+        ]
+        assert determine_ready_status(conds) == "ready"
 
     def test_empty_conditions(self):
         assert determine_ready_status([]) == "unknown"
@@ -293,9 +350,22 @@ class TestParseHelmRelease:
             },
             status_extra={
                 "observedGeneration": 2,
-                "lastAppliedRevision": "1.0.0",
                 "lastAttemptedRevision": "1.0.0",
-                "lastReleaseRevision": 3,
+                "history": [
+                    {
+                        "version": 3,
+                        "status": "deployed",
+                        "chartName": "nginx",
+                        "chartVersion": "1.0.0",
+                        "appVersion": "1.25.0",
+                    },
+                    {
+                        "version": 2,
+                        "status": "superseded",
+                        "chartName": "nginx",
+                        "chartVersion": "0.9.0",
+                    },
+                ],
             },
         )
         resource = parse_flux_resource(raw, "HelmRelease", "Deployments")
@@ -564,17 +634,84 @@ class TestParseResourceSet:
             namespace="flux-system",
             conditions=[_make_condition(status="True")],
             spec={
-                "inputRef": {"kind": "ConfigMap", "name": "my-inputs"},
-                "interval": "5m",
+                "inputsFrom": [
+                    {
+                        "apiVersion": "fluxcd.controlplane.io/v1",
+                        "kind": "ResourceSetInputProvider",
+                        "name": "my-inputs",
+                    },
+                ],
             },
         )
+        raw["metadata"]["annotations"] = {
+            "fluxcd.controlplane.io/reconcileEvery": "5m",
+        }
         resource = parse_flux_resource(raw, "ResourceSet", "Deployments")
         assert resource.kind == "ResourceSet"
         assert resource.category == "Deployments"
-        # Primary attributes: flattened source ref
-        assert resource.extra_attributes["source"] == "ConfigMap/my-inputs"
-        # Diagnostic attributes
+        # Primary attributes: first named input provider
+        assert resource.extra_attributes["source"] == "ResourceSetInputProvider/my-inputs"
+        assert resource.extra_attributes["input_providers"] == [
+            "ResourceSetInputProvider/my-inputs"
+        ]
+        assert resource.extra_attributes["summary"] == (
+            "my-resource-set from ResourceSetInputProvider/my-inputs"
+        )
+        # The interval comes from the reconcileEvery annotation
         assert resource.diagnostic_attributes["interval"] == "5m"
+
+    def test_interval_is_none_without_the_annotation(self):
+        raw = _make_raw_resource(kind="ResourceSet", spec={"interval": "5m"})
+        resource = parse_flux_resource(raw, "ResourceSet", "Deployments")
+        assert resource.diagnostic_attributes["interval"] is None
+
+    def test_selector_only_inputs(self):
+        raw = _make_raw_resource(
+            kind="ResourceSet",
+            name="apps",
+            spec={
+                "inputsFrom": [
+                    {
+                        "kind": "ResourceSetInputProvider",
+                        "selector": {"matchLabels": {"team": "a"}},
+                    },
+                ],
+            },
+        )
+        resource = parse_flux_resource(raw, "ResourceSet", "Deployments")
+        attrs = resource.extra_attributes
+        assert attrs["input_providers"] == ["ResourceSetInputProvider (selector)"]
+        assert attrs["source"] == ""
+        assert attrs["source_ref_name"] == ""
+        assert attrs["summary"] == "apps"
+
+    def test_mixed_named_and_selector_inputs(self):
+        raw = _make_raw_resource(
+            kind="ResourceSet",
+            spec={
+                "inputsFrom": [
+                    {"kind": "ResourceSetInputProvider", "selector": {}},
+                    {"kind": "ResourceSetInputProvider", "name": "second"},
+                    {"kind": "ResourceSetInputProvider", "name": "third"},
+                ],
+            },
+        )
+        attrs = parse_flux_resource(raw, "ResourceSet", "Deployments").extra_attributes
+        assert attrs["input_providers"] == [
+            "ResourceSetInputProvider (selector)",
+            "ResourceSetInputProvider/second",
+            "ResourceSetInputProvider/third",
+        ]
+        # The first *named* provider is the one linked to an HA entity
+        assert attrs["source_ref_kind"] == "ResourceSetInputProvider"
+        assert attrs["source_ref_name"] == "second"
+        assert attrs["source_ref_namespace"] == ""
+
+    def test_no_inputs(self):
+        raw = _make_raw_resource(kind="ResourceSet", spec={"inputs": [{"a": "b"}]})
+        attrs = parse_flux_resource(raw, "ResourceSet", "Deployments").extra_attributes
+        assert attrs["input_providers"] is None
+        assert attrs["source"] == ""
 
 
 # --- parse_flux_resource: ArtifactGenerator ---
@@ -586,17 +723,62 @@ class TestParseArtifactGenerator:
             name="my-generator",
             namespace="flux-system",
             conditions=[_make_condition(status="True")],
-            spec={"interval": "15m"},
+            spec={
+                "sources": [
+                    {"alias": "app", "kind": "GitRepository", "name": "app-repo"},
+                    {
+                        "alias": "charts",
+                        "kind": "OCIRepository",
+                        "name": "charts",
+                        "namespace": "shared",
+                    },
+                ],
+                "artifacts": [
+                    {"name": "frontend", "copy": [{"from": "@app/web/**", "to": "@artifact/"}]},
+                    {"name": "backend", "copy": [{"from": "@app/api/**", "to": "@artifact/"}]},
+                ],
+            },
             status_extra={
-                "artifact": {"revision": "gen-rev", "digest": "sha256:gen"},
+                "observedSourcesDigest": "sha256:abc",
+                "inventory": [
+                    {
+                        "kind": "ExternalArtifact",
+                        "name": "frontend",
+                        "namespace": "flux-system",
+                        "digest": "sha256:1",
+                        "filename": "1.tar.gz",
+                    },
+                    {
+                        "kind": "ExternalArtifact",
+                        "name": "backend",
+                        "namespace": "flux-system",
+                        "digest": "sha256:2",
+                        "filename": "2.tar.gz",
+                    },
+                    # Managed namespaces are in the inventory too
+                    {"kind": "Namespace", "name": "team-a"},
+                ],
             },
         )
         resource = parse_flux_resource(raw, "ArtifactGenerator", "Sources")
         assert resource.kind == "ArtifactGenerator"
         assert resource.category == "Sources"
-        # Diagnostic attributes
-        assert resource.diagnostic_attributes["interval"] == "15m"
-        assert resource.diagnostic_attributes["artifact_revision"] == "gen-rev"
+        # Primary attributes
+        assert resource.extra_attributes["sources"] == [
+            "GitRepository/app-repo",
+            "OCIRepository/shared/charts",
+        ]
+        assert resource.extra_attributes["artifacts"] == ["frontend", "backend"]
+        assert resource.extra_attributes["summary"] == "my-generator"
+        # Only the generated ExternalArtifacts are counted, not the Namespace
+        assert resource.diagnostic_attributes["artifact_count"] == 2
+
+    def test_empty_generator(self):
+        raw = _make_raw_resource(kind="ArtifactGenerator", name="empty")
+        resource = parse_flux_resource(raw, "ArtifactGenerator", "Sources")
+        assert resource.extra_attributes["sources"] is None
+        assert resource.extra_attributes["artifacts"] is None
+        assert resource.diagnostic_attributes["artifact_count"] == 0
 
 
 # --- parse_flux_resource: ExternalArtifact ---
@@ -608,19 +790,47 @@ class TestParseExternalArtifact:
             name="my-ext-artifact",
             namespace="flux-system",
             conditions=[_make_condition(status="True")],
-            spec={"url": "https://example.com/artifact.tar.gz", "interval": "1h"},
+            spec={
+                "sourceRef": {
+                    "apiVersion": "source.extensions.fluxcd.io/v1beta1",
+                    "kind": "ArtifactGenerator",
+                    "name": "my-generator",
+                },
+            },
             status_extra={
-                "artifact": {"revision": "ext-rev", "digest": "sha256:ext"},
+                "artifact": {
+                    "revision": "ext-rev",
+                    "digest": "sha256:ext",
+                    "url": "http://source-watcher.flux-system.svc/x.tar.gz",
+                },
             },
         )
         resource = parse_flux_resource(raw, "ExternalArtifact", "Sources")
         assert resource.kind == "ExternalArtifact"
         assert resource.category == "Sources"
-        # Primary attributes
-        assert resource.extra_attributes["url"] == "https://example.com/artifact.tar.gz"
+        # Primary attributes: the object that produces the artifact
+        attrs = resource.extra_attributes
+        assert attrs["source"] == "ArtifactGenerator/my-generator"
+        assert attrs["source_ref_kind"] == "ArtifactGenerator"
+        assert attrs["source_ref_name"] == "my-generator"
+        assert attrs["source_ref_namespace"] == ""
+        assert attrs["summary"] == "my-ext-artifact from ArtifactGenerator/my-generator"
+        assert "url" not in attrs
         # Diagnostic attributes
-        assert resource.diagnostic_attributes["interval"] == "1h"
         assert resource.diagnostic_attributes["artifact_revision"] == "ext-rev"
+        assert resource.diagnostic_attributes["artifact_checksum"] == "sha256:ext"
+        assert "interval" not in resource.diagnostic_attributes
+
+    def test_without_source_ref(self):
+        """spec.sourceRef is optional; a third-party controller may omit it."""
+        raw = {
+            "metadata": {"name": "third-party", "namespace": "apps"},
+            "status": {"artifact": {"revision": "v1"}},
+        }
+        resource = parse_flux_resource(raw, "ExternalArtifact", "Sources")
+        assert resource.extra_attributes["source"] == ""
+        assert resource.extra_attributes["summary"] == "third-party"
+        assert resource.diagnostic_attributes["artifact_revision"] == "v1"
 
 
 # --- parse_flux_resource: ResourceSetInputProvider ---
@@ -633,18 +843,40 @@ class TestParseResourceSetInputProvider:
             namespace="flux-system",
             conditions=[_make_condition(status="True")],
             spec={
-                "resourceRef": {
-                    "kind": "ConfigMap",
-                    "name": "my-config",
-                    "namespace": "default",
-                },
+                "type": "GitHubPullRequest",
+                "url": "https://github.com/org/repo",
+                "filter": {"labels": ["deploy/preview"]},
+            },
+            status_extra={
+                "exportedInputs": [{"id": "1"}, {"id": "2"}, {"id": "3"}],
+                "lastExportedRevision": "sha256:abc",
             },
         )
         resource = parse_flux_resource(raw, "ResourceSetInputProvider", "Sources")
         assert resource.kind == "ResourceSetInputProvider"
         assert resource.category == "Sources"
-        # Primary attributes: flattened source ref
-        assert resource.extra_attributes["source"] == "ConfigMap/default/my-config"
+        attrs = resource.extra_attributes
+        assert attrs["provider_type"] == "GitHubPullRequest"
+        assert attrs["url"] == "https://github.com/org/repo"
+        assert attrs["exported_inputs"] == 3
+        assert attrs["summary"] == (
+            "my-provider (GitHubPullRequest) from https://github.com/org/repo"
+        )
+
+    def test_static_provider(self):
+        """A Static provider has no url and may not have exported anything yet."""
+        raw = _make_raw_resource(
+            kind="ResourceSetInputProvider",
+            name="static",
+            spec={"type": "Static", "defaultValues": {"a": "b"}},
+        )
+        attrs = parse_flux_resource(
+            raw, "ResourceSetInputProvider", "Sources"
+        ).extra_attributes
+        assert attrs["provider_type"] == "Static"
+        assert attrs["url"] == ""
+        assert attrs["exported_inputs"] is None
+        assert attrs["summary"] == "static (Static)"
 
 
 # --- Edge cases ---
@@ -1032,33 +1264,234 @@ class TestNormalizedSourceRefFields:
             name="my-set",
             namespace="flux-system",
             conditions=[_make_condition(status="True")],
-            spec={"inputRef": {"kind": "ResourceSetInputProvider", "name": "my-provider"}},
+            spec={
+                "inputsFrom": [
+                    {"kind": "ResourceSetInputProvider", "name": "my-provider"},
+                ],
+            },
         )
         resource = parse_flux_resource(raw, "ResourceSet", "Deployments")
         attrs = resource.extra_attributes
         assert attrs["source"] == "ResourceSetInputProvider/my-provider"
         assert attrs["source_ref_kind"] == "ResourceSetInputProvider"
         assert attrs["source_ref_name"] == "my-provider"
-        # inputRef has no namespace field
+        # inputsFrom entries have no namespace: providers share the namespace
         assert attrs["source_ref_namespace"] == ""
 
-    def test_resource_set_input_provider_source_ref_fields(self):
+    def test_external_artifact_source_ref_fields(self):
         raw = _make_raw_resource(
-            kind="ResourceSetInputProvider",
-            name="my-provider",
-            namespace="flux-system",
-            conditions=[_make_condition(status="True")],
+            kind="ExternalArtifact",
+            name="frontend",
+            namespace="apps",
             spec={
-                "resourceRef": {
-                    "kind": "ConfigMap",
-                    "name": "my-config",
-                    "namespace": "default",
+                "sourceRef": {
+                    "kind": "ArtifactGenerator",
+                    "name": "split",
+                    "namespace": "flux-system",
                 },
             },
         )
-        resource = parse_flux_resource(raw, "ResourceSetInputProvider", "Sources")
+        attrs = parse_flux_resource(raw, "ExternalArtifact", "Sources").extra_attributes
+        assert attrs["source"] == "ArtifactGenerator/flux-system/split"
+        assert attrs["source_ref_kind"] == "ArtifactGenerator"
+        assert attrs["source_ref_name"] == "split"
+        assert attrs["source_ref_namespace"] == "flux-system"
+
+    def test_resource_set_input_provider_has_no_source_ref(self):
+        """A ResourceSetInputProvider points at a URL, not at another resource."""
+        raw = _make_raw_resource(
+            kind="ResourceSetInputProvider",
+            name="my-provider",
+            spec={"type": "OCIArtifactTag", "url": "oci://ghcr.io/org/app"},
+        )
+        attrs = parse_flux_resource(
+            raw, "ResourceSetInputProvider", "Sources"
+        ).extra_attributes
+        assert "source_ref_kind" not in attrs
+        assert "source" not in attrs
+
+
+# --- HelmRelease: status.history (helm.toolkit.fluxcd.io/v2) ---
+
+def _snapshot(version: int, status: str, chart_version: str, name: str = "podinfo") -> dict:
+    return {
+        "version": version,
+        "status": status,
+        "chartName": name,
+        "chartVersion": chart_version,
+        "appVersion": chart_version,
+    }
+
+
+def _chart_ref_release(history: list[dict] | None, **status_extra) -> dict:
+    """A HelmRelease that points at an OCIRepository with spec.chartRef."""
+    status = dict(status_extra)
+    if history is not None:
+        status["history"] = history
+    return _make_raw_resource(
+        kind="HelmRelease",
+        name="podinfo",
+        namespace="apps",
+        spec={
+            "interval": "10m",
+            "chartRef": {"kind": "OCIRepository", "name": "podinfo-chart"},
+        },
+        status_extra=status,
+    )
+
+
+class TestHelmReleaseHistory:
+    def test_chart_ref_release_takes_name_and_version_from_history(self):
+        raw = _chart_ref_release(
+            [_snapshot(2, "deployed", "6.9.0"), _snapshot(1, "superseded", "6.8.0")],
+            lastAttemptedRevision="6.9.0+abc",
+        )
+        resource = parse_flux_resource(raw, "HelmRelease", "Deployments")
         attrs = resource.extra_attributes
-        assert attrs["source"] == "ConfigMap/default/my-config"
-        assert attrs["source_ref_kind"] == "ConfigMap"
-        assert attrs["source_ref_name"] == "my-config"
-        assert attrs["source_ref_namespace"] == "default"
+        assert attrs["chart_name"] == "podinfo"
+        assert attrs["chart_version"] == "6.9.0"
+        assert attrs["chart_ref_kind"] == "OCIRepository"
+        assert attrs["chart_ref_name"] == "podinfo-chart"
+        assert attrs["summary"] == "podinfo 6.9.0"
+        diag = resource.diagnostic_attributes
+        assert diag["last_applied_revision"] == "6.9.0"
+        assert diag["last_attempted_revision"] == "6.9.0+abc"
+        assert diag["last_release_revision"] == 2
+
+    def test_history_order_does_not_matter(self):
+        raw = _chart_ref_release(
+            [_snapshot(1, "superseded", "6.8.0"), _snapshot(2, "deployed", "6.9.0")]
+        )
+        diag = parse_flux_resource(raw, "HelmRelease", "Deployments").diagnostic_attributes
+        assert diag["last_applied_revision"] == "6.9.0"
+        assert diag["last_release_revision"] == 2
+
+    def test_failed_upgrade_keeps_the_previous_release_as_applied(self):
+        """The newest snapshot failed; the one before it is still installed."""
+        raw = _chart_ref_release(
+            [_snapshot(3, "failed", "7.0.0"), _snapshot(2, "deployed", "6.9.0")]
+        )
+        resource = parse_flux_resource(raw, "HelmRelease", "Deployments")
+        assert resource.extra_attributes["chart_version"] == "6.9.0"
+        assert resource.diagnostic_attributes["last_applied_revision"] == "6.9.0"
+        assert resource.diagnostic_attributes["last_release_revision"] == 3
+
+    def test_rollback_is_the_deployed_release(self):
+        raw = _chart_ref_release(
+            [
+                _snapshot(4, "deployed", "6.9.0"),  # rollback
+                _snapshot(3, "failed", "7.0.0"),
+                _snapshot(2, "superseded", "6.9.0"),
+            ]
+        )
+        diag = parse_flux_resource(raw, "HelmRelease", "Deployments").diagnostic_attributes
+        assert diag["last_applied_revision"] == "6.9.0"
+        assert diag["last_release_revision"] == 4
+
+    def test_failed_first_install_has_no_applied_revision(self):
+        raw = _chart_ref_release([_snapshot(1, "failed", "6.9.0")])
+        resource = parse_flux_resource(raw, "HelmRelease", "Deployments")
+        # The name is known from the attempt, but nothing is deployed
+        assert resource.extra_attributes["chart_name"] == "podinfo"
+        assert resource.extra_attributes["chart_version"] == ""
+        assert resource.diagnostic_attributes["last_applied_revision"] == ""
+        assert resource.diagnostic_attributes["last_release_revision"] == 1
+
+    def test_uninstalled_release_has_no_applied_revision(self):
+        raw = _chart_ref_release([_snapshot(1, "uninstalled", "6.9.0")])
+        diag = parse_flux_resource(raw, "HelmRelease", "Deployments").diagnostic_attributes
+        assert diag["last_applied_revision"] == ""
+
+    def test_empty_history(self):
+        for history in ([], None):
+            raw = _chart_ref_release(history)
+            resource = parse_flux_resource(raw, "HelmRelease", "Deployments")
+            assert resource.extra_attributes["chart_name"] == ""
+            assert resource.extra_attributes["chart_version"] == ""
+            assert resource.diagnostic_attributes["last_applied_revision"] == ""
+            assert resource.diagnostic_attributes["last_release_revision"] is None
+
+    def test_deprecated_last_release_revision_is_used_without_history(self):
+        raw = _chart_ref_release(None, lastReleaseRevision=7)
+        diag = parse_flux_resource(raw, "HelmRelease", "Deployments").diagnostic_attributes
+        assert diag["last_release_revision"] == 7
+
+    def test_spec_chart_wins_over_history(self):
+        """An inline chart spec keeps reporting the name and version it asks for."""
+        raw = _make_raw_resource(
+            kind="HelmRelease",
+            spec={
+                "chart": {
+                    "spec": {
+                        "chart": "nginx",
+                        "version": "1.x",
+                        "sourceRef": {"kind": "HelmRepository", "name": "bitnami"},
+                    }
+                },
+            },
+            status_extra={"history": [_snapshot(1, "deployed", "1.4.2", name="nginx")]},
+        )
+        resource = parse_flux_resource(raw, "HelmRelease", "Deployments")
+        assert resource.extra_attributes["chart_version"] == "1.x"
+        assert resource.diagnostic_attributes["last_applied_revision"] == "1.4.2"
+
+    def test_spec_chart_without_version_uses_the_deployed_version(self):
+        raw = _make_raw_resource(
+            kind="HelmRelease",
+            spec={
+                "chart": {
+                    "spec": {
+                        "chart": "nginx",
+                        "sourceRef": {"kind": "HelmRepository", "name": "bitnami"},
+                    }
+                },
+            },
+            status_extra={"history": [_snapshot(1, "deployed", "1.4.2", name="nginx")]},
+        )
+        attrs = parse_flux_resource(raw, "HelmRelease", "Deployments").extra_attributes
+        assert attrs["chart_version"] == "1.4.2"
+
+    def test_malformed_history_does_not_crash(self):
+        raw = _chart_ref_release(["oops", {"version": "x", "status": "deployed"}, None])
+        resource = parse_flux_resource(raw, "HelmRelease", "Deployments")
+        assert resource.diagnostic_attributes["last_applied_revision"] == ""
+
+
+# --- parse_flux_resource: failures are not hidden behind "progressing" ---
+
+class TestFailingResourceStatus:
+    def test_failing_kustomization_is_not_ready(self):
+        raw = _make_raw_resource(
+            kind="Kustomization",
+            conditions=[
+                _make_condition(
+                    cond_type="Reconciling", status="True", reason="ProgressingWithRetry"
+                ),
+                _make_condition(
+                    status="False", reason="BuildFailed", message="kustomize build failed"
+                ),
+            ],
+        )
+        resource = parse_flux_resource(raw, "Kustomization", "Deployments")
+        assert resource.ready_status == "not_ready"
+        assert resource.reason == "BuildFailed"
+        assert resource.message == "kustomize build failed"
+
+    def test_stalled_resource_is_not_ready(self):
+        raw = _make_raw_resource(
+            kind="ResourceSet",
+            conditions=[
+                _make_condition(cond_type="Stalled", status="True", reason="BuildFailed"),
+            ],
+        )
+        resource = parse_flux_resource(raw, "ResourceSet", "Deployments")
+        assert resource.ready_status == "not_ready"
+
+    def test_suspended_still_overrides_a_failure(self):
+        raw = _make_raw_resource(
+            kind="Kustomization",
+            spec={"suspend": True},
+            conditions=[_make_condition(status="False", reason="BuildFailed")],
+        )
+        resource = parse_flux_resource(raw, "Kustomization", "Deployments")
+        assert resource.ready_status == "suspended"

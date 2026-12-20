@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .const import (
+    ANNOTATION_RECONCILE_EVERY,
     CATEGORY_CONTROLLERS,
     STATE_DEGRADED,
     STATE_NOT_READY,
@@ -85,20 +86,27 @@ def determine_ready_status(conditions: list[FluxCondition]) -> str:
     """Determine the overall ready status from conditions.
 
     Returns 'ready', 'not_ready', 'progressing', or 'unknown'.
-    A resource is considered progressing when it has a Reconciling
-    condition with status 'True' and is not yet ready.
+
+    Flux controllers set Ready to 'Unknown' while a reconciliation is in
+    progress, so a Ready condition of 'False' always means a failure.  A
+    failing resource that Flux keeps retrying carries Ready=False together
+    with Reconciling=True (reason ProgressingWithRetry); it is reported as
+    not_ready, not progressing, so the state does not hide the failure or
+    flap between retries.
     """
     ready = get_ready_condition(conditions)
     if ready is not None and ready.status == "True":
         return STATE_READY
 
-    # Check for an active Reconciling condition before reporting not_ready/unknown
-    for cond in conditions:
-        if cond.type == "Reconciling" and cond.status == "True":
-            return STATE_PROGRESSING
-
     if ready is not None and ready.status == "False":
         return STATE_NOT_READY
+
+    # Stalled: the controller gave up until the object changes
+    if _get_condition_flag(conditions, "Stalled"):
+        return STATE_NOT_READY
+
+    if _get_condition_flag(conditions, "Reconciling"):
+        return STATE_PROGRESSING
 
     return STATE_UNKNOWN
 
@@ -159,6 +167,13 @@ def parse_flux_resource(
         resource.extra_attributes = primary
         resource.diagnostic_attributes = diagnostic
 
+    # Flux Operator kinds carry their interval in an annotation, not the spec
+    if kind == "ResourceSet":
+        annotations = metadata.get("annotations") or {}
+        resource.diagnostic_attributes["interval"] = annotations.get(
+            ANNOTATION_RECONCILE_EVERY
+        )
+
     # Compute and store a human-readable summary
     summary = _compute_summary(resource)
     if summary:
@@ -189,7 +204,7 @@ def _compute_summary(resource: FluxResource) -> str:
         base = " ".join(parts)
         return f"{base} from {source}" if source else base
 
-    if kind in ("GitRepository", "OCIRepository", "HelmRepository", "ExternalArtifact"):
+    if kind in ("GitRepository", "OCIRepository", "HelmRepository"):
         url = attrs.get("url", "")
         ref = (
             attrs.get("branch")
@@ -216,9 +231,15 @@ def _compute_summary(resource: FluxResource) -> str:
         version = attrs.get("distribution_version", "")
         return f"FluxCD {version}".strip() if version else "FluxCD"
 
-    if kind in ("ResourceSet", "ResourceSetInputProvider"):
+    if kind in ("ResourceSet", "ExternalArtifact"):
         source = attrs.get("source", "")
         return f"{name} from {source}" if source else name
+
+    if kind == "ResourceSetInputProvider":
+        provider_type = attrs.get("provider_type", "")
+        url = attrs.get("url", "")
+        base = f"{name} ({provider_type})" if provider_type else name
+        return f"{base} from {url}" if url else base
 
     if kind == "ArtifactGenerator":
         return name
@@ -280,6 +301,24 @@ def _parse_kustomization_attrs(
     return primary, diagnostic
 
 
+def _helm_release_history(status: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return the HelmRelease status.history snapshots, newest release first.
+
+    Each snapshot describes one Helm release revision (version, status,
+    chartName, chartVersion, appVersion, ...).  helm-controller keeps the
+    list up to the last successful release.
+    """
+
+    def _version(snapshot: dict[str, Any]) -> int:
+        try:
+            return int(snapshot.get("version") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    history = [h for h in status.get("history") or [] if isinstance(h, dict)]
+    return sorted(history, key=_version, reverse=True)
+
+
 def _parse_helm_release_attrs(
     spec: dict[str, Any], status: dict[str, Any]
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -287,42 +326,56 @@ def _parse_helm_release_attrs(
 
     HelmRelease supports two chart-referencing styles:
     - spec.chart.spec.sourceRef  — inline chart spec with a source reference
-    - spec.chartRef              — direct reference to a HelmChart resource (Flux v2.3+)
+      (HelmRepository, GitRepository or Bucket)
+    - spec.chartRef              — direct reference to an OCIRepository,
+      HelmChart or ExternalArtifact
 
     We parse both and expose separate source_ref_* and chart_ref_* fields so
     that the sensor layer can resolve either to a linked HA entity/device.
+
+    A chartRef release has no chart name or version in its spec, so those
+    fall back to status.history, which also replaces the removed
+    status.lastAppliedRevision and the deprecated status.lastReleaseRevision.
     """
-    chart_spec = spec.get("chart", {}).get("spec", {})
-    source_ref = chart_spec.get("sourceRef", {})
+    chart_spec = (spec.get("chart") or {}).get("spec") or {}
+    source_ref = chart_spec.get("sourceRef") or {}
     source_kind = source_ref.get("kind", "")
     source_name = source_ref.get("name", "")
     source_namespace = source_ref.get("namespace", "")
 
-    # spec.chartRef is used when the HelmRelease points directly at a
-    # HelmChart resource instead of embedding a chart spec inline.
-    chart_ref = spec.get("chartRef", {})
+    chart_ref = spec.get("chartRef") or {}
     chart_ref_kind = chart_ref.get("kind", "")
     chart_ref_name = chart_ref.get("name", "")
     chart_ref_namespace = chart_ref.get("namespace", "")
 
+    history = _helm_release_history(status)
+    latest = history[0] if history else {}
+    # The release Helm currently has installed.  There is none after a failed
+    # first install or an uninstall; a failed upgrade leaves the previous
+    # release deployed.
+    deployed = next((h for h in history if h.get("status") == "deployed"), {})
+
     primary: dict[str, Any] = {
-        "chart_name": chart_spec.get("chart", ""),
-        "chart_version": chart_spec.get("version", ""),
+        "chart_name": chart_spec.get("chart") or latest.get("chartName", ""),
+        "chart_version": chart_spec.get("version") or deployed.get("chartVersion", ""),
         "source": _format_source_ref(source_kind, source_name, source_namespace) if source_kind else "",
         # Normalized ref fields for entity relationship resolution
         "source_ref_kind": source_kind,
         "source_ref_name": source_name,
         "source_ref_namespace": source_namespace,
-        # Direct HelmChart reference (Flux v2.3+ chartRef)
+        # Direct chart reference (spec.chartRef)
         "chart_ref_kind": chart_ref_kind,
         "chart_ref_name": chart_ref_name,
         "chart_ref_namespace": chart_ref_namespace,
     }
     diagnostic: dict[str, Any] = {
         "interval": spec.get("interval", ""),
-        "last_applied_revision": status.get("lastAppliedRevision", ""),
+        # Chart version of the currently deployed release
+        "last_applied_revision": deployed.get("chartVersion", ""),
         "last_attempted_revision": status.get("lastAttemptedRevision", ""),
-        "last_release_revision": status.get("lastReleaseRevision"),
+        "last_release_revision": latest.get("version")
+        if latest
+        else status.get("lastReleaseRevision"),
     }
     return primary, diagnostic
 
@@ -432,33 +485,73 @@ def _parse_flux_instance_attrs(
 def _parse_resource_set_attrs(
     spec: dict[str, Any], status: dict[str, Any]
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Extract ResourceSet-specific attributes from spec and status."""
-    input_ref = spec.get("inputRef", {})
-    input_kind = input_ref.get("kind", "")
-    input_name = input_ref.get("name", "")
+    """Extract ResourceSet-specific attributes from spec and status.
+
+    spec.inputsFrom is a list of ResourceSetInputProvider references in the
+    ResourceSet's own namespace.  Each entry names a provider or selects
+    providers by label.  The first named provider is exposed through the
+    normalized source_ref_* fields so it can be linked to its HA entity.
+    """
+    providers: list[str] = []
+    first_kind = ""
+    first_name = ""
+    for ref in spec.get("inputsFrom") or []:
+        if not isinstance(ref, dict):
+            continue
+        ref_kind = ref.get("kind") or "ResourceSetInputProvider"
+        ref_name = ref.get("name", "")
+        if ref_name:
+            providers.append(_format_source_ref(ref_kind, ref_name))
+            if not first_name:
+                first_kind, first_name = ref_kind, ref_name
+        elif ref.get("selector") is not None:
+            providers.append(f"{ref_kind} (selector)")
+
     primary: dict[str, Any] = {
-        "source": _format_source_ref(input_kind, input_name) if input_kind else "",
+        "source": _format_source_ref(first_kind, first_name) if first_name else "",
+        "input_providers": providers or None,
         # Normalized ref fields for entity relationship resolution
-        "source_ref_kind": input_kind,
-        "source_ref_name": input_name,
+        "source_ref_kind": first_kind,
+        "source_ref_name": first_name,
         "source_ref_namespace": "",
     }
-    diagnostic: dict[str, Any] = {
-        "interval": spec.get("interval", ""),
-    }
+    # The interval comes from an annotation; parse_flux_resource fills it in.
+    diagnostic: dict[str, Any] = {}
     return primary, diagnostic
 
 
 def _parse_artifact_generator_attrs(
     spec: dict[str, Any], status: dict[str, Any]
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Extract ArtifactGenerator-specific attributes from spec and status."""
-    artifact = status.get("artifact", {})
-    primary: dict[str, Any] = {}
+    """Extract ArtifactGenerator-specific attributes from spec and status.
+
+    An ArtifactGenerator combines or splits sources (spec.sources) into
+    ExternalArtifacts (spec.artifacts).  status.inventory lists what it
+    manages: the generated ExternalArtifacts and any managed Namespaces.
+    """
+    sources = [
+        _format_source_ref(
+            src.get("kind", ""), src.get("name", ""), src.get("namespace", "")
+        )
+        for src in spec.get("sources") or []
+        if isinstance(src, dict) and src.get("kind") and src.get("name")
+    ]
+    artifacts = [
+        art["name"]
+        for art in spec.get("artifacts") or []
+        if isinstance(art, dict) and art.get("name")
+    ]
+    primary: dict[str, Any] = {
+        "sources": sources or None,
+        "artifacts": artifacts or None,
+    }
     diagnostic: dict[str, Any] = {
-        "interval": spec.get("interval", ""),
-        "artifact_revision": artifact.get("revision", ""),
-        "artifact_checksum": artifact.get("digest", ""),
+        "artifact_count": sum(
+            1
+            for item in status.get("inventory") or []
+            if isinstance(item, dict)
+            and item.get("kind", "ExternalArtifact") == "ExternalArtifact"
+        ),
     }
     return primary, diagnostic
 
@@ -466,13 +559,26 @@ def _parse_artifact_generator_attrs(
 def _parse_external_artifact_attrs(
     spec: dict[str, Any], status: dict[str, Any]
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Extract ExternalArtifact-specific attributes from spec and status."""
-    artifact = status.get("artifact", {})
+    """Extract ExternalArtifact-specific attributes from spec and status.
+
+    The only spec field is the optional sourceRef, which points at the
+    object that produces the artifact (for example an ArtifactGenerator).
+    """
+    artifact = status.get("artifact") or {}
+    source_ref = spec.get("sourceRef") or {}
+    source_kind = source_ref.get("kind", "")
+    source_name = source_ref.get("name", "")
+    source_namespace = source_ref.get("namespace", "")
     primary: dict[str, Any] = {
-        "url": spec.get("url", ""),
+        "source": _format_source_ref(source_kind, source_name, source_namespace)
+        if source_kind
+        else "",
+        # Normalized ref fields for entity relationship resolution
+        "source_ref_kind": source_kind,
+        "source_ref_name": source_name,
+        "source_ref_namespace": source_namespace,
     }
     diagnostic: dict[str, Any] = {
-        "interval": spec.get("interval", ""),
         "artifact_revision": artifact.get("revision", ""),
         "artifact_checksum": artifact.get("digest", ""),
     }
@@ -483,20 +589,11 @@ def _parse_resource_set_input_provider_attrs(
     spec: dict[str, Any], status: dict[str, Any]
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Extract ResourceSetInputProvider-specific attributes from spec and status."""
-    resource_ref = spec.get("resourceRef", {})
-    resource_kind = resource_ref.get("kind", "")
-    resource_name = resource_ref.get("name", "")
-    resource_namespace = resource_ref.get("namespace", "")
+    exported = status.get("exportedInputs")
     primary: dict[str, Any] = {
-        "source": _format_source_ref(
-            resource_kind, resource_name, resource_namespace
-        )
-        if resource_kind
-        else "",
-        # Normalized ref fields for entity relationship resolution
-        "source_ref_kind": resource_kind,
-        "source_ref_name": resource_name,
-        "source_ref_namespace": resource_namespace,
+        "provider_type": spec.get("type", ""),
+        "url": spec.get("url", ""),
+        "exported_inputs": len(exported) if isinstance(exported, list) else None,
     }
     diagnostic: dict[str, Any] = {}
     return primary, diagnostic

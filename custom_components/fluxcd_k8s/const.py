@@ -29,6 +29,11 @@ CATEGORY_CONTROLLERS = "Controllers"
 # ---------------------------------------------------------------------------
 # FluxCD CRD definitions
 # Each entry: group, version, plural, kind, category, resource_type
+#
+# "version" is the version served by current Flux releases (checked against
+# the Flux v2.10 and Flux Operator v0.65 CRDs).  When the cluster answers 404
+# for it, the API client asks the cluster which version it does serve, so
+# older and newer Flux releases keep working without a change here.
 # ---------------------------------------------------------------------------
 
 # Sources (source.toolkit.fluxcd.io)
@@ -70,16 +75,17 @@ FLUX_BUCKET = {
 
 FLUX_OCIREPOSITORY = {
     "group": "source.toolkit.fluxcd.io",
-    "version": "v1beta2",
+    "version": "v1",
     "plural": "ocirepositories",
     "kind": "OCIRepository",
     "category": CATEGORY_SOURCES,
     "resource_type": "OCI Repositories",
 }
 
+# ArtifactGenerator is reconciled by source-watcher and lives in its own group.
 FLUX_ARTIFACTGENERATOR = {
-    "group": "source.toolkit.fluxcd.io",
-    "version": "v1beta2",
+    "group": "source.extensions.fluxcd.io",
+    "version": "v1beta1",
     "plural": "artifactgenerators",
     "kind": "ArtifactGenerator",
     "category": CATEGORY_SOURCES,
@@ -88,7 +94,7 @@ FLUX_ARTIFACTGENERATOR = {
 
 FLUX_EXTERNALARTIFACT = {
     "group": "source.toolkit.fluxcd.io",
-    "version": "v1beta2",
+    "version": "v1",
     "plural": "externalartifacts",
     "kind": "ExternalArtifact",
     "category": CATEGORY_SOURCES,
@@ -185,4 +191,13 @@ FLUX_CONTROLLER_NAMES = [
     "notification-controller",
     "image-reflector-controller",
     "image-automation-controller",
+    "source-watcher",
 ]
+
+# Flux Operator kinds have no spec.interval; the interval is set with this
+# annotation on the object.
+ANNOTATION_RECONCILE_EVERY = "fluxcd.controlplane.io/reconcileEvery"
+
+# How long a resource kind confirmed as not installed is skipped before the
+# cluster is asked about it again.
+MISSING_CRD_RECHECK_SECONDS = 600
