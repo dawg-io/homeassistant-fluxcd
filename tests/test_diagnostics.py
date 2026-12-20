@@ -150,6 +150,32 @@ class TestFreeTextLeaks:
         assert "/srv/private-kube" not in json.dumps(result)
 
 
+class TestQuotedAndShortCredentials:
+    """JSON-style quoted header keys and short credentials, on both endpoints."""
+
+    MESSAGE = (
+        'request headers {"Authorization": "Basic dTpw", "X": "y"}\n'
+        "retried with Bearer ab1 and failed\n"
+        "'proxy-authorization': 'Digest username=\"u\"'"
+    )
+
+    def _check(self, result):
+        text = json.dumps(result)
+        for leak in ("dTpw", "ab1", 'username=\\"u'):
+            assert leak not in text, leak
+
+    def test_entry(self):
+        entry, coordinator, res = _setup()
+        res.message = self.MESSAGE
+        self._check(diagnostics.build_entry_diagnostics(entry, coordinator, None, None))
+
+    def test_device(self):
+        entry, coordinator, res = _setup()
+        res.message = self.MESSAGE
+        identifiers = {(DOMAIN, f"{ENTRY}_GitRepository_flux-system_app")}
+        self._check(diagnostics.build_device_diagnostics(entry, coordinator, identifiers))
+
+
 class TestErrorSummary:
     def test_none(self):
         assert diagnostics._error_summary(None) is None

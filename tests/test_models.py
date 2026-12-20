@@ -2063,6 +2063,12 @@ class TestTimeAttributes:
             "S1",
         )
 
+    def test_nanoseconds_beyond_microseconds(self):
+        assert self._newest("2026-01-01T00:00:00.123456999Z", "2026-01-01T00:00:00.123456001Z") == (
+            "2026-01-01T00:00:00.123456999Z",
+            "S0",
+        )
+
     def test_unparsable_times_are_skipped(self):
         assert self._newest("not a time", "2026-12-20T10:00:00Z", "") == ("2026-12-20T10:00:00Z", "S1")
         assert self._newest("garbage") == ("", "")

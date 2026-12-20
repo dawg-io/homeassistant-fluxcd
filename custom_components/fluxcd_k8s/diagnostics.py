@@ -47,16 +47,15 @@ _SCRUBBERS: list[tuple[re.Pattern[str], str]] = [
     # Authorization: <anything>: the whole value, to the end of the line
     # (Digest values hold commas and quotes)
     (
-        re.compile(r"(?i)\b((?:proxy-)?authorization)\s*[:=][^\r\n]*"),
+        re.compile(r"(?i)\b((?:proxy-)?authorization)[\"']?\s*[:=][^\r\n]*"),
         rf"\1: {REDACTED}",
     ),
     # bare Digest credentials: Digest username="x", realm=..., response="..."
     (re.compile(r"(?i)\b(digest)\s+[\w-]+\s*=[^\r\n]*"), rf"\1 {REDACTED}"),
-    # bare Bearer/Basic/Negotiate/NTLM credentials
-    (
-        re.compile(r"(?i)\b(bearer|basic|negotiate|ntlm)\s+[A-Za-z0-9._~+/=-]{8,}"),
-        rf"\1 {REDACTED}",
-    ),
+    # bare Bearer/Basic credentials, however short ("Basic dTpw" is u:p)
+    (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+"), rf"\1 {REDACTED}"),
+    # Negotiate/NTLM tokens are long; the words alone are ordinary English
+    (re.compile(r"(?i)\b(negotiate|ntlm)\s+[A-Za-z0-9+/=]{8,}"), rf"\1 {REDACTED}"),
     # token=..., password: ..., "secret": "..."
     (
         re.compile(rf"(?i)\b({_SECRET_WORD})([\"']?\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;&'\"]+)"),

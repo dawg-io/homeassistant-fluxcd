@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -158,18 +159,34 @@ def _apply_generation_rule(resource: FluxResource) -> None:
     )
 
 
-def _parse_time(value: Any) -> datetime | None:
-    """Parse an RFC 3339 time (any offset, any fraction); None if it is not one."""
+_FRACTION = re.compile(r"\.(\d+)")
+
+
+def _parse_time(value: Any) -> tuple[datetime, int] | None:
+    """Parse an RFC 3339 time into a sortable (instant, nanoseconds) pair.
+
+    Any offset and any fraction are accepted; the fraction is kept to the
+    nanosecond, since datetime keeps only microseconds.  None if it is not
+    a time.
+    """
     if not isinstance(value, str) or not value:
         return None
     text = value.strip()
     if text[-1:] in ("Z", "z"):
         text = text[:-1] + "+00:00"
+    nanos = 0
+    match = _FRACTION.search(text)
+    if match:
+        digits = match.group(1)
+        nanos = int(digits[:9].ljust(9, "0"))
+        text = text[: match.start()] + text[match.end():]
     try:
         parsed = datetime.fromisoformat(text)
     except ValueError:
         return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed, nanos
 
 
 def _latest_reconcile(status: dict[str, Any]) -> tuple[str, str]:
@@ -179,7 +196,7 @@ def _latest_reconcile(status: dict[str, Any]) -> tuple[str, str]:
     offsets other than Z would sort wrongly as text.
     """
     newest: dict[str, Any] | None = None
-    newest_at: datetime | None = None
+    newest_at: tuple[datetime, int] | None = None
     for entry in status.get("history") or []:
         if not isinstance(entry, dict):
             continue
