@@ -38,6 +38,11 @@ _KIND_ICONS: dict[str, str] = {
     "ArtifactGenerator": "mdi:file-code-outline",
     "ExternalArtifact": "mdi:download-box-outline",
     "ResourceSetInputProvider": "mdi:database-import-outline",
+    "ImageRepository": "mdi:image-multiple-outline",
+    "ImagePolicy": "mdi:image-check-outline",
+    "ImageUpdateAutomation": "mdi:robot-outline",
+    "Receiver": "mdi:webhook",
+    "FluxReport": "mdi:clipboard-pulse-outline",
     "ControllerComponent": "mdi:cog-outline",
 }
 
@@ -91,6 +96,29 @@ _KIND_EXTRA_DIAGNOSTIC_SENSORS: dict[str, list[tuple[str, str, str]]] = {
         ("artifact_revision", "Artifact Revision", "mdi:tag-outline"),
     ],
     "ResourceSetInputProvider": [],
+    "ImageRepository": [
+        ("interval", "Interval", "mdi:timer-outline"),
+        ("tag_count", "Tag Count", "mdi:counter"),
+        ("last_scan_time", "Last Scan", "mdi:clock-outline"),
+    ],
+    "ImagePolicy": [
+        ("latest_tag", "Latest Tag", "mdi:tag-outline"),
+    ],
+    "ImageUpdateAutomation": [
+        ("interval", "Interval", "mdi:timer-outline"),
+        ("last_automation_run_time", "Last Run", "mdi:clock-outline"),
+        ("last_push_commit", "Last Push Commit", "mdi:source-commit"),
+        ("last_push_time", "Last Push Time", "mdi:clock-outline"),
+    ],
+    "Receiver": [
+        ("interval", "Interval", "mdi:timer-outline"),
+    ],
+    "FluxReport": [
+        ("distribution_version", "Flux Version", "mdi:tag-outline"),
+        ("operator_version", "Operator Version", "mdi:tag-outline"),
+        ("kubernetes_version", "Kubernetes Version", "mdi:kubernetes"),
+        ("failing_resources", "Failing Resources", "mdi:alert-circle-outline"),
+    ],
     "ControllerComponent": [
         ("desired_replicas", "Desired Replicas", "mdi:counter"),
         ("ready_replicas", "Ready Replicas", "mdi:counter"),

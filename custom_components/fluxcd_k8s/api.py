@@ -16,18 +16,24 @@ from kubernetes_asyncio.client.exceptions import ApiException
 from .const import (
     ACCESS_MODE_IN_CLUSTER,
     FLUX_ARTIFACTGENERATOR,
+    FLUX_AUTOMATION,
     FLUX_BUCKET,
     FLUX_CONTROLLER_NAMES,
     FLUX_CONTROLLER_NAMESPACE,
     FLUX_DEPLOYMENTS,
     FLUX_EXTERNALARTIFACT,
     FLUX_FLUXINSTANCE,
+    FLUX_FLUXREPORT,
     FLUX_GITREPOSITORY,
     FLUX_HELMCHART,
     FLUX_HELMRELEASE,
     FLUX_HELMREPOSITORY,
+    FLUX_IMAGEPOLICY,
+    FLUX_IMAGEREPOSITORY,
+    FLUX_IMAGEUPDATEAUTOMATION,
     FLUX_KUSTOMIZATION,
     FLUX_OCIREPOSITORY,
+    FLUX_RECEIVER,
     FLUX_RESOURCES,
     FLUX_RESOURCESET,
     FLUX_RESOURCESETINPUTPROVIDER,
@@ -310,6 +316,10 @@ class FluxKubernetesClient:
         """Fetch all FluxCD Deployment resources."""
         return await self._async_fetch_group(FLUX_DEPLOYMENTS)
 
+    async def async_fetch_automation(self) -> list[FluxResource]:
+        """Fetch all FluxCD Automation resources (image automation, Receivers)."""
+        return await self._async_fetch_group(FLUX_AUTOMATION)
+
     # ------------------------------------------------------------------
     # Per-resource-type fetch functions
     # ------------------------------------------------------------------
@@ -361,6 +371,26 @@ class FluxKubernetesClient:
     async def async_fetch_resourcesets(self) -> list[FluxResource]:
         """Fetch ResourceSet resources."""
         return await self._async_fetch_single_kind(FLUX_RESOURCESET)
+
+    async def async_fetch_imagerepositories(self) -> list[FluxResource]:
+        """Fetch ImageRepository resources."""
+        return await self._async_fetch_single_kind(FLUX_IMAGEREPOSITORY)
+
+    async def async_fetch_imagepolicies(self) -> list[FluxResource]:
+        """Fetch ImagePolicy resources."""
+        return await self._async_fetch_single_kind(FLUX_IMAGEPOLICY)
+
+    async def async_fetch_imageupdateautomations(self) -> list[FluxResource]:
+        """Fetch ImageUpdateAutomation resources."""
+        return await self._async_fetch_single_kind(FLUX_IMAGEUPDATEAUTOMATION)
+
+    async def async_fetch_receivers(self) -> list[FluxResource]:
+        """Fetch Receiver resources."""
+        return await self._async_fetch_single_kind(FLUX_RECEIVER)
+
+    async def async_fetch_fluxreports(self) -> list[FluxResource]:
+        """Fetch FluxReport resources (one per Flux Operator, named "flux")."""
+        return await self._async_fetch_single_kind(FLUX_FLUXREPORT)
 
     async def async_get_flux_controllers(self) -> list[FluxResource]:
         """Fetch FluxCD controller Deployments from the flux-system namespace.

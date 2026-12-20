@@ -7,8 +7,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .const import (
+    ANNOTATION_RECONCILE,
     ANNOTATION_RECONCILE_EVERY,
     CATEGORY_CONTROLLERS,
+    RECONCILE_DISABLED,
     STATE_DEGRADED,
     STATE_NOT_READY,
     STATE_PROGRESSING,
@@ -174,6 +176,11 @@ def parse_flux_resource(
             ANNOTATION_RECONCILE_EVERY
         )
 
+    # A FluxReport's Ready condition only says the report was written, so its
+    # state comes from what the report says about Flux.
+    if kind == "FluxReport":
+        _apply_flux_report_state(resource, metadata, spec)
+
     # Compute and store a human-readable summary
     summary = _compute_summary(resource)
     if summary:
@@ -243,6 +250,39 @@ def _compute_summary(resource: FluxResource) -> str:
 
     if kind == "ArtifactGenerator":
         return name
+
+    if kind == "ImageRepository":
+        image = attrs.get("image", "")
+        tag_count = resource.diagnostic_attributes.get("tag_count")
+        base = f"{name}: {tag_count} tags" if tag_count is not None else name
+        return f"{base} from {image}" if image else base
+
+    if kind == "ImagePolicy":
+        tag = attrs.get("latest_tag", "")
+        return f"{name} \u2192 {tag}" if tag else name
+
+    if kind == "ImageUpdateAutomation":
+        branch = attrs.get("push_branch", "")
+        if not branch and not attrs.get("push_refspec"):
+            branch = attrs.get("checkout_branch", "")
+        source = attrs.get("source", "")
+        base = f"{name} pushes to {branch}" if branch else name
+        return f"{base} from {source}" if source else base
+
+    if kind == "Receiver":
+        receiver_type = attrs.get("receiver_type", "")
+        return f"{name} ({receiver_type})" if receiver_type else name
+
+    if kind == "FluxReport":
+        version = attrs.get("distribution_version", "")
+        base = f"Flux {version}" if version else "Flux"
+        details = []
+        if attrs.get("components_ready"):
+            details.append(f"{attrs['components_ready']} components ready")
+        failing = attrs.get("failing_resources") or 0
+        if failing:
+            details.append(f"{failing} failing")
+        return f"{base}: {', '.join(details)}" if details else base
 
     return ""
 
@@ -602,6 +642,322 @@ def _parse_resource_set_input_provider_attrs(
     return primary, diagnostic
 
 
+def _parse_image_repository_attrs(
+    spec: dict[str, Any], status: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Extract ImageRepository-specific attributes from spec and status."""
+    scan = status.get("lastScanResult") or {}
+    latest_tags = scan.get("latestTags")
+    primary: dict[str, Any] = {
+        "image": spec.get("image", ""),
+        "canonical_image_name": status.get("canonicalImageName", ""),
+        "provider": spec.get("provider") or "generic",
+        "latest_tags": list(latest_tags)
+        if isinstance(latest_tags, list) and latest_tags
+        else None,
+    }
+    diagnostic: dict[str, Any] = {
+        "interval": spec.get("interval", ""),
+        "tag_count": scan.get("tagCount"),
+        "last_scan_time": scan.get("scanTime", ""),
+    }
+    return primary, diagnostic
+
+
+def _format_image_ref(ref: dict[str, Any]) -> str:
+    """Format an ImagePolicy image reference as name:tag[@digest]."""
+    name = ref.get("name", "")
+    tag = ref.get("tag", "")
+    digest = ref.get("digest", "")
+    if not name:
+        return ""
+    image = f"{name}:{tag}" if tag else name
+    return f"{image}@{digest}" if digest else image
+
+
+def _format_image_policy_rule(policy: dict[str, Any]) -> str:
+    """Describe an ImagePolicy's spec.policy as 'semver <range>' and so on."""
+    semver = policy.get("semver")
+    if isinstance(semver, dict):
+        return f"semver {semver.get('range', '')}".strip()
+    for rule in ("numerical", "alphabetical"):
+        value = policy.get(rule)
+        if isinstance(value, dict):
+            # Flux defaults the order to ascending
+            return f"{rule} {value.get('order') or 'asc'}"
+    return ""
+
+
+def _parse_image_policy_attrs(
+    spec: dict[str, Any], status: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Extract ImagePolicy-specific attributes from spec and status.
+
+    spec.imageRepositoryRef is exposed through the normalized source_ref_*
+    fields so the policy links to its ImageRepository entity.
+    """
+    latest = status.get("latestRef") or {}
+    previous = status.get("observedPreviousRef") or {}
+    repo_ref = spec.get("imageRepositoryRef") or {}
+    repo_name = repo_ref.get("name", "")
+    repo_namespace = repo_ref.get("namespace", "")
+    primary: dict[str, Any] = {
+        "latest_image": _format_image_ref(latest),
+        "latest_tag": latest.get("tag", ""),
+        "previous_tag": previous.get("tag", ""),
+        "policy": _format_image_policy_rule(spec.get("policy") or {}),
+        "image_repository": _format_source_ref(
+            "ImageRepository", repo_name, repo_namespace
+        )
+        if repo_name
+        else "",
+        # Normalized ref fields for entity relationship resolution
+        "source_ref_kind": "ImageRepository" if repo_name else "",
+        "source_ref_name": repo_name,
+        "source_ref_namespace": repo_namespace,
+    }
+    diagnostic: dict[str, Any] = {
+        "latest_tag": latest.get("tag", ""),
+    }
+    return primary, diagnostic
+
+
+def _parse_image_update_automation_attrs(
+    spec: dict[str, Any], status: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Extract ImageUpdateAutomation-specific attributes from spec and status.
+
+    Branches are reported only as the automation's own spec sets them: an
+    empty checkout branch means it uses the GitRepository's reference, and a
+    push refspec may push somewhere other than a branch.
+    """
+    source_ref = spec.get("sourceRef") or {}
+    source_name = source_ref.get("name", "")
+    # Flux defaults the kind to GitRepository
+    source_kind = source_ref.get("kind") or ("GitRepository" if source_name else "")
+    source_namespace = source_ref.get("namespace", "")
+    git = spec.get("git") or {}
+    checkout_ref = (git.get("checkout") or {}).get("ref") or {}
+    push = git.get("push") or {}
+    primary: dict[str, Any] = {
+        "source": _format_source_ref(source_kind, source_name, source_namespace)
+        if source_name
+        else "",
+        # Normalized ref fields for entity relationship resolution
+        "source_ref_kind": source_kind,
+        "source_ref_name": source_name,
+        "source_ref_namespace": source_namespace,
+        "checkout_branch": checkout_ref.get("branch", ""),
+        "push_branch": push.get("branch", ""),
+        "push_refspec": push.get("refspec", ""),
+        "update_path": (spec.get("update") or {}).get("path", ""),
+    }
+    diagnostic: dict[str, Any] = {
+        "interval": spec.get("interval", ""),
+        "last_automation_run_time": status.get("lastAutomationRunTime", ""),
+        "last_push_commit": status.get("lastPushCommit", ""),
+        "last_push_time": status.get("lastPushTime", ""),
+    }
+    return primary, diagnostic
+
+
+def _format_receiver_resource(ref: dict[str, Any]) -> str:
+    """Format a Receiver spec.resources entry.
+
+    A named resource is 'Kind/name' or 'Kind/namespace/name'; a wildcard
+    ('*') with matchLabels becomes 'Kind/namespace/* (key=value,...)'.
+    """
+    kind = ref.get("kind", "")
+    name = ref.get("name", "")
+    namespace = ref.get("namespace", "")
+    base = _format_source_ref(kind, name, namespace)
+    labels = ref.get("matchLabels")
+    if name == "*" and isinstance(labels, dict) and labels:
+        selector = ",".join(f"{k}={v}" for k, v in sorted(labels.items()))
+        return f"{base} ({selector})"
+    return base
+
+
+def _parse_receiver_attrs(
+    spec: dict[str, Any], status: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Extract Receiver-specific attributes from spec and status.
+
+    status.webhookPath is left out on purpose: it is derived from the
+    Receiver's secret token, and anyone who knows it can call the webhook.
+    """
+    events = spec.get("events")
+    resources = [
+        _format_receiver_resource(ref)
+        for ref in spec.get("resources") or []
+        if isinstance(ref, dict) and ref.get("kind") and ref.get("name")
+    ]
+    primary: dict[str, Any] = {
+        "receiver_type": spec.get("type", ""),
+        "events": list(events) if isinstance(events, list) and events else None,
+        "resources": resources or None,
+    }
+    diagnostic: dict[str, Any] = {
+        "interval": spec.get("interval", ""),
+    }
+    return primary, diagnostic
+
+
+def _as_int(value: Any) -> int:
+    """Return value as an int, or 0 when it is not a number."""
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _parse_flux_report_attrs(
+    spec: dict[str, Any], status: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Extract FluxReport attributes.
+
+    The Flux Operator writes the report into spec: distribution, components,
+    reconcilers, sync, cluster and operator.  status has only conditions.
+    """
+    distribution = spec.get("distribution") or {}
+    cluster = spec.get("cluster") or {}
+    operator = spec.get("operator") or {}
+    sync = spec.get("sync") or {}
+
+    components = [c for c in spec.get("components") or [] if isinstance(c, dict)]
+    not_ready = [c.get("name", "") for c in components if not c.get("ready")]
+
+    failing_total = 0
+    suspended_total = 0
+    failing_kinds: list[str] = []
+    for rec in spec.get("reconcilers") or []:
+        if not isinstance(rec, dict):
+            continue
+        stats = rec.get("stats") or {}
+        failing = _as_int(stats.get("failing"))
+        failing_total += failing
+        suspended_total += _as_int(stats.get("suspended"))
+        if failing:
+            failing_kinds.append(f"{rec.get('kind', '')}: {failing}")
+
+    primary: dict[str, Any] = {
+        "distribution_version": distribution.get("version", ""),
+        "distribution_status": distribution.get("status", ""),
+        "managed_by": distribution.get("managedBy", ""),
+        "operator_version": operator.get("version", ""),
+        "kubernetes_version": cluster.get("serverVersion", ""),
+        "cluster_platform": cluster.get("platform", ""),
+        "cluster_nodes": cluster.get("nodes"),
+        "components_ready": f"{len(components) - len(not_ready)}/{len(components)}"
+        if components
+        else "",
+        "components_not_ready": not_ready or None,
+        "failing_resources": failing_total,
+        "failing_kinds": failing_kinds or None,
+        "suspended_resources": suspended_total,
+        "sync_id": sync.get("id", ""),
+        "sync_source": sync.get("source", ""),
+        "sync_path": sync.get("path", ""),
+        "sync_ready": sync.get("ready") if sync else None,
+        "sync_status": sync.get("status", ""),
+    }
+    diagnostic: dict[str, Any] = {
+        "distribution_version": distribution.get("version", ""),
+        "operator_version": operator.get("version", ""),
+        "kubernetes_version": cluster.get("serverVersion", ""),
+        "failing_resources": failing_total,
+    }
+    return primary, diagnostic
+
+
+def _apply_flux_report_state(
+    resource: FluxResource, metadata: dict[str, Any], spec: dict[str, Any]
+) -> None:
+    """Set a FluxReport's state from the report's contents.
+
+    The operator marks the report Ready after every run, even when the report
+    says Flux is broken or it could not read part of the cluster, so Ready
+    alone says nothing about Flux's health.  Order:
+
+    1. reconcile annotation "disabled" -> suspended (the report is frozen)
+    2. Ready not True -> the common rule (not_ready / progressing / unknown)
+    3. Flux not installed -> not_ready
+    4. report incomplete (distribution status unknown, no components or no
+       reconcilers) -> unknown
+    5. a component not ready, or the cluster sync not ready -> not_ready
+    6. resources failing -> degraded
+    7. otherwise -> ready
+    """
+    annotations = metadata.get("annotations") or {}
+    if annotations.get(ANNOTATION_RECONCILE) == RECONCILE_DISABLED:
+        resource.suspend = True
+        resource.ready_status = STATE_SUSPENDED
+        return
+
+    if resource.ready_status != STATE_READY:
+        return
+
+    attrs = resource.extra_attributes
+    distribution = spec.get("distribution") or {}
+    dist_status = distribution.get("status", "")
+
+    def _set(state: str, reason: str, message: str) -> None:
+        resource.ready_status = state
+        resource.reason = reason
+        resource.message = message
+
+    if dist_status == "Not Installed":
+        _set(STATE_NOT_READY, "DistributionNotInstalled", "Flux is not installed")
+        return
+
+    missing = []
+    if not dist_status or dist_status == "Unknown":
+        missing.append("distribution")
+    if not attrs.get("components_ready"):
+        missing.append("components")
+    if not any(isinstance(r, dict) for r in spec.get("reconcilers") or []):
+        missing.append("reconcilers")
+    if missing:
+        _set(
+            STATE_UNKNOWN,
+            "ReportIncomplete",
+            "The Flux Operator could not report: " + ", ".join(missing),
+        )
+        return
+
+    problems: list[str] = []
+    reasons: list[str] = []
+    if attrs.get("components_not_ready"):
+        reasons.append("ComponentsNotReady")
+        problems.append(
+            "Components not ready: " + ", ".join(attrs["components_not_ready"])
+        )
+    sync = spec.get("sync") or {}
+    if sync and not sync.get("ready"):
+        reasons.append("SyncNotReady")
+        detail = (sync.get("status") or "").strip()
+        sync_id = sync.get("id", "")
+        problems.append(
+            f"Sync {sync_id} not ready" + (f": {detail}" if detail else "")
+        )
+    if problems:
+        _set(STATE_NOT_READY, reasons[0], "; ".join(problems))
+        return
+
+    failing = attrs.get("failing_resources") or 0
+    if failing:
+        kinds = ", ".join(attrs.get("failing_kinds") or [])
+        _set(
+            STATE_DEGRADED,
+            "FailingResources",
+            f"{failing} failing resources" + (f" ({kinds})" if kinds else ""),
+        )
+
+
 # Map resource kind to its attribute parser
 _KIND_ATTR_PARSERS: dict[
     str,
@@ -622,6 +978,11 @@ _KIND_ATTR_PARSERS: dict[
     "ArtifactGenerator": _parse_artifact_generator_attrs,
     "ExternalArtifact": _parse_external_artifact_attrs,
     "ResourceSetInputProvider": _parse_resource_set_input_provider_attrs,
+    "ImageRepository": _parse_image_repository_attrs,
+    "ImagePolicy": _parse_image_policy_attrs,
+    "ImageUpdateAutomation": _parse_image_update_automation_attrs,
+    "Receiver": _parse_receiver_attrs,
+    "FluxReport": _parse_flux_report_attrs,
 }
 
 

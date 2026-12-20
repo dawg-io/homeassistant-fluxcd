@@ -470,3 +470,175 @@ class TestDiagnosticSensorDefinitions:
         sensors = sensor_mod._create_diagnostic_sensors(coordinator, _FakeEntry(), resource)
         by_key = {s._attr_key: s for s in sensors}
         assert by_key["artifact_count"].native_value == 1
+
+
+# ---------------------------------------------------------------------------
+# Automation kinds and FluxReport
+# ---------------------------------------------------------------------------
+
+class TestNewKindDiagnosticSensors:
+    def test_image_repository(self):
+        assert _diagnostic_keys("ImageRepository") == [
+            "ready_condition",
+            "observed_generation",
+            "interval",
+            "tag_count",
+            "last_scan_time",
+        ]
+
+    def test_image_policy(self):
+        assert _diagnostic_keys("ImagePolicy") == [
+            "ready_condition",
+            "observed_generation",
+            "latest_tag",
+        ]
+
+    def test_image_update_automation(self):
+        assert _diagnostic_keys("ImageUpdateAutomation") == [
+            "ready_condition",
+            "observed_generation",
+            "interval",
+            "last_automation_run_time",
+            "last_push_commit",
+            "last_push_time",
+        ]
+
+    def test_receiver(self):
+        assert _diagnostic_keys("Receiver") == [
+            "ready_condition",
+            "observed_generation",
+            "interval",
+        ]
+
+    def test_flux_report(self):
+        assert _diagnostic_keys("FluxReport") == [
+            "ready_condition",
+            "observed_generation",
+            "distribution_version",
+            "operator_version",
+            "kubernetes_version",
+            "failing_resources",
+        ]
+
+    def test_values_come_from_the_parsed_resource(self):
+        import fluxcd_k8s.sensor as sensor_mod
+
+        raw = {
+            "metadata": {"name": "podinfo", "namespace": "flux-system"},
+            "spec": {"image": "nginx", "interval": "5m"},
+            "status": {"lastScanResult": {"tagCount": 7, "scanTime": "2026-12-20T10:00:00Z"}},
+        }
+        resource = parse_flux_resource(raw, "ImageRepository", "Automation")
+        coordinator = _FakeCoordinator()
+        coordinator.data = {"ImageRepository": [resource]}
+        sensors = sensor_mod._create_diagnostic_sensors(coordinator, _FakeEntry(), resource)
+        by_key = {s._attr_key: s.native_value for s in sensors}
+        assert by_key["tag_count"] == 7
+        assert by_key["interval"] == "5m"
+        assert by_key["last_scan_time"] == "2026-12-20T10:00:00Z"
+
+    def test_device_names(self):
+        for kind, label in (
+            ("ImageRepository", "Image Repositories"),
+            ("ImagePolicy", "Image Policies"),
+            ("ImageUpdateAutomation", "Image Update Automations"),
+            ("Receiver", "Receivers"),
+            ("FluxReport", "Flux Reports"),
+        ):
+            info = _build_device_info(ENTRY_ID, _make_resource(kind, "x", "flux-system"))
+            assert info["name"] == f"flux-system/x ({label})"
+            assert info["model"] == label
+
+    def test_new_kinds_have_icons(self):
+        import fluxcd_k8s.sensor as sensor_mod
+
+        for kind in ("ImageRepository", "ImagePolicy", "ImageUpdateAutomation", "Receiver", "FluxReport"):
+            assert kind in sensor_mod._KIND_ICONS
+
+
+def _resolve_with(resource, entity_map):
+    """Run _resolve_relationships with a fake entity registry."""
+    import fluxcd_k8s.sensor as sensor_mod
+
+    sensor = _make_sensor(resource)
+    orig_er, orig_dr = sensor_mod.er, sensor_mod.dr
+    try:
+        sensor_mod.er = type("er", (), {
+            "async_get": staticmethod(lambda hass: _FakeEntityReg(entity_map))
+        })()
+        sensor_mod.dr = type("dr", (), {
+            "async_get": staticmethod(lambda hass: _FakeDeviceReg({}))
+        })()
+        return sensor._resolve_relationships(resource)
+    finally:
+        sensor_mod.er, sensor_mod.dr = orig_er, orig_dr
+
+
+class TestNewKindRelationships:
+    def _policy(self, repo_ref):
+        raw = {
+            "metadata": {"name": "podinfo", "namespace": "apps"},
+            "spec": {"imageRepositoryRef": repo_ref},
+            "status": {},
+        }
+        return parse_flux_resource(raw, "ImagePolicy", "Automation")
+
+    def _automation(self, source_ref):
+        raw = {
+            "metadata": {"name": "apps", "namespace": "flux-system"},
+            "spec": {"sourceRef": source_ref},
+            "status": {},
+        }
+        return parse_flux_resource(raw, "ImageUpdateAutomation", "Automation")
+
+    def test_image_policy_links_repository_in_its_own_namespace(self):
+        uid = f"{DOMAIN}_{ENTRY_ID}_ImageRepository_apps_podinfo"
+        result = _resolve_with(self._policy({"name": "podinfo"}), {uid: "sensor.repo"})
+        assert result["source_entity_id"] == "sensor.repo"
+
+    def test_image_policy_links_repository_in_another_namespace(self):
+        uid = f"{DOMAIN}_{ENTRY_ID}_ImageRepository_images_podinfo"
+        result = _resolve_with(
+            self._policy({"name": "podinfo", "namespace": "images"}), {uid: "sensor.repo"}
+        )
+        assert result["source_entity_id"] == "sensor.repo"
+
+    def test_image_policy_untracked_repository_leaves_ids_out(self):
+        result = _resolve_with(self._policy({"name": "podinfo"}), {})
+        assert result == {}
+
+    def test_automation_links_git_repository(self):
+        uid = f"{DOMAIN}_{ENTRY_ID}_GitRepository_flux-system_fleet"
+        result = _resolve_with(self._automation({"name": "fleet"}), {uid: "sensor.fleet"})
+        assert result["source_entity_id"] == "sensor.fleet"
+
+    def test_automation_links_git_repository_in_another_namespace(self):
+        uid = f"{DOMAIN}_{ENTRY_ID}_GitRepository_git_fleet"
+        result = _resolve_with(
+            self._automation({"kind": "GitRepository", "name": "fleet", "namespace": "git"}),
+            {uid: "sensor.fleet"},
+        )
+        assert result["source_entity_id"] == "sensor.fleet"
+
+    def test_automation_untracked_source_leaves_ids_out(self):
+        assert _resolve_with(self._automation({"name": "fleet"}), {}) == {}
+
+
+class TestFluxReportStatusAttributes:
+    def test_disabled_report_shows_suspended(self):
+        raw = {
+            "metadata": {
+                "name": "flux",
+                "namespace": "flux-system",
+                "annotations": {"fluxcd.controlplane.io/reconcile": "disabled"},
+            },
+            "spec": {},
+            "status": {},
+        }
+        resource = parse_flux_resource(raw, "FluxReport", "Controllers")
+        sensor = _make_sensor(resource)
+        sensor.hass = None
+        attrs = sensor.extra_state_attributes
+        assert sensor.native_value == "suspended"
+        assert attrs["suspended"] is True
+        assert attrs["category"] == "controllers"
