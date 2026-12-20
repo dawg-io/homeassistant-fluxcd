@@ -6,6 +6,7 @@ import importlib.util
 import logging
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -30,6 +31,8 @@ def _ensure_k8s_client_attrs():
         k8s_client.ApiClient = object
     if not hasattr(k8s_client, "CustomObjectsApi"):
         k8s_client.CustomObjectsApi = object
+    if not hasattr(k8s_client, "ApisApi"):
+        k8s_client.ApisApi = object
     if not hasattr(k8s_client, "VersionApi"):
         k8s_client.VersionApi = object
     if not hasattr(k8s_client, "Configuration"):
@@ -81,6 +84,41 @@ def _isolate_kubeconfig_search(monkeypatch):
     monkeypatch.setattr(_kubeconfig_module, "DEFAULT_SEARCH_DIRS", ())
 
 
+def _api_group(name: str, versions: list[str], preferred: str | None = None):
+    """Build one entry of the APIGroupList that /apis returns."""
+    return SimpleNamespace(
+        name=name,
+        versions=[SimpleNamespace(version=v) for v in versions],
+        preferred_version=SimpleNamespace(version=preferred) if preferred else None,
+    )
+
+
+def _discovery(groups: list, resources: dict[tuple[str, str], list[str]]):
+    """Return (ApisApi mock, CustomObjectsApi mock) answering discovery calls.
+
+    ``groups`` is what /apis lists; ``resources`` maps (group, version) to the
+    plurals that /apis/<group>/<version> lists.  A missing key answers 404.
+    """
+    apis_api = MagicMock()
+    apis_api.get_api_versions = AsyncMock(return_value=SimpleNamespace(groups=groups))
+
+    async def _get_api_resources(group, version):
+        if (group, version) not in resources:
+            raise ApiException(status=404)
+        return SimpleNamespace(
+            resources=[SimpleNamespace(name=n) for n in resources[(group, version)]]
+        )
+
+    custom_api = MagicMock()
+    custom_api.get_api_resources = AsyncMock(side_effect=_get_api_resources)
+    return apis_api, custom_api
+
+
+def _no_flux_cluster():
+    """Discovery mocks for a cluster with no Flux CRDs at all."""
+    return _discovery([_api_group("apps", ["v1"], "v1")], {})
+
+
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
@@ -95,8 +133,10 @@ class TestNotFoundHandling:
         flux_client = FluxKubernetesClient(hass=MagicMock(), access_mode="kubeconfig")
         flux_client._api_client = object()
 
+        apis_api, custom_api = _no_flux_cluster()
         with (
-            patch.object(_api_module, "CustomObjectsApi", return_value=MagicMock()),
+            patch.object(_api_module, "CustomObjectsApi", return_value=custom_api),
+            patch.object(_api_module, "ApisApi", return_value=apis_api),
             patch.object(
                 flux_client,
                 "_async_list_flux_resource",
@@ -121,8 +161,10 @@ class TestNotFoundHandling:
         flux_client = FluxKubernetesClient(hass=MagicMock(), access_mode="kubeconfig")
         flux_client._api_client = object()
 
+        apis_api, custom_api = _no_flux_cluster()
         with (
-            patch.object(_api_module, "CustomObjectsApi", return_value=MagicMock()),
+            patch.object(_api_module, "CustomObjectsApi", return_value=custom_api),
+            patch.object(_api_module, "ApisApi", return_value=apis_api),
             patch.object(
                 flux_client,
                 "_async_list_flux_resource",
@@ -194,8 +236,10 @@ class TestNotFoundHandling:
         flux_client = FluxKubernetesClient(hass=MagicMock(), access_mode="kubeconfig")
         flux_client._api_client = object()
 
+        apis_api, custom_api = _no_flux_cluster()
         with (
-            patch.object(_api_module, "CustomObjectsApi", return_value=MagicMock()),
+            patch.object(_api_module, "CustomObjectsApi", return_value=custom_api),
+            patch.object(_api_module, "ApisApi", return_value=apis_api),
             patch.object(
                 flux_client,
                 "_async_list_flux_resource",
@@ -206,6 +250,300 @@ class TestNotFoundHandling:
             result = await flux_client.async_get_all_flux_resources()
 
         assert result == []
+
+
+OCI_CRD = {
+    "group": "source.toolkit.fluxcd.io",
+    "version": "v1",
+    "plural": "ocirepositories",
+    "kind": "OCIRepository",
+    "category": "Sources",
+}
+OCI_KEY = ("source.toolkit.fluxcd.io", "ocirepositories")
+
+
+def _client_listing(versions_that_work: dict[str, list]):
+    """Return (client, calls): listing answers per version, 404 for the rest."""
+    flux_client = FluxKubernetesClient(hass=MagicMock(), access_mode="kubeconfig")
+    flux_client._api_client = object()
+    calls: list[str] = []
+
+    async def _list(custom_api, group, version, plural, kind, category):
+        calls.append(version)
+        if version not in versions_that_work:
+            raise ApiException(status=404)
+        return versions_that_work[version]
+
+    flux_client._async_list_flux_resource = _list
+    return flux_client, calls
+
+
+class TestVersionFallback:
+    """A 404 makes the client ask the cluster which API version it serves."""
+
+    @pytest.mark.asyncio
+    async def test_known_version_needs_no_discovery(self):
+        flux_client, calls = _client_listing({"v1": ["repo"]})
+        apis_api, custom_api = _no_flux_cluster()
+
+        with patch.object(_api_module, "ApisApi", return_value=apis_api):
+            result = await flux_client._async_list_kind(custom_api, OCI_CRD)
+
+        assert result == ["repo"]
+        assert calls == ["v1"]
+        apis_api.get_api_versions.assert_not_awaited()
+        custom_api.get_api_resources.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_falls_back_to_the_version_the_cluster_serves(self, caplog):
+        """An older Flux serves OCIRepository only as v1beta2."""
+        flux_client, calls = _client_listing({"v1beta2": ["old-repo"]})
+        apis_api, custom_api = _discovery(
+            [_api_group("source.toolkit.fluxcd.io", ["v1beta2", "v1"], "v1")],
+            {
+                ("source.toolkit.fluxcd.io", "v1"): ["gitrepositories"],
+                ("source.toolkit.fluxcd.io", "v1beta2"): ["ocirepositories"],
+            },
+        )
+
+        with (
+            patch.object(_api_module, "ApisApi", return_value=apis_api),
+            caplog.at_level(logging.INFO, logger=_api_module.__name__),
+        ):
+            first = await flux_client._async_list_kind(custom_api, OCI_CRD)
+            second = await flux_client._async_list_kind(custom_api, OCI_CRD)
+
+        assert first == ["old-repo"]
+        assert second == ["old-repo"]
+        # v1 404s once, then the remembered version is used directly
+        assert calls == ["v1", "v1beta2", "v1beta2"]
+        assert flux_client._resolved_versions[OCI_KEY] == "v1beta2"
+        apis_api.get_api_versions.assert_awaited_once()
+        info = [r for r in caplog.records if r.levelno == logging.INFO]
+        assert len(info) == 1
+        assert "v1beta2" in info[0].getMessage()
+
+    @pytest.mark.asyncio
+    async def test_preferred_version_is_tried_first(self):
+        flux_client, calls = _client_listing({"v2": ["a"], "v3": ["b"]})
+        apis_api, custom_api = _discovery(
+            [_api_group("source.toolkit.fluxcd.io", ["v2", "v3"], "v3")],
+            {
+                ("source.toolkit.fluxcd.io", "v2"): ["ocirepositories"],
+                ("source.toolkit.fluxcd.io", "v3"): ["ocirepositories"],
+            },
+        )
+
+        with patch.object(_api_module, "ApisApi", return_value=apis_api):
+            result = await flux_client._async_list_kind(custom_api, OCI_CRD)
+
+        assert result == ["b"]
+        assert calls == ["v1", "v3"]
+
+    @pytest.mark.asyncio
+    async def test_missing_crd_is_skipped_until_the_recheck_time(self, caplog):
+        flux_client, calls = _client_listing({})
+        apis_api, custom_api = _no_flux_cluster()
+        now = [1000.0]
+
+        with (
+            patch.object(_api_module, "ApisApi", return_value=apis_api),
+            patch.object(_api_module, "time", SimpleNamespace(monotonic=lambda: now[0])),
+            caplog.at_level(logging.DEBUG, logger=_api_module.__name__),
+        ):
+            assert await flux_client._async_list_kind(custom_api, OCI_CRD) == []
+            assert calls == ["v1"]
+
+            # Within the window: no request at all
+            now[0] += _api_module.MISSING_CRD_RECHECK_SECONDS - 1
+            assert await flux_client._async_list_kind(custom_api, OCI_CRD) == []
+            assert calls == ["v1"]
+
+            # After it: the cluster is asked again
+            now[0] += 2
+            assert await flux_client._async_list_kind(custom_api, OCI_CRD) == []
+            assert calls == ["v1", "v1"]
+
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert any("not available" in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_crd_installed_later_is_picked_up_after_the_recheck_time(self):
+        working: dict[str, list] = {}
+        flux_client, calls = _client_listing(working)
+        apis_api, custom_api = _no_flux_cluster()
+        now = [1000.0]
+
+        with (
+            patch.object(_api_module, "ApisApi", return_value=apis_api),
+            patch.object(_api_module, "time", SimpleNamespace(monotonic=lambda: now[0])),
+        ):
+            assert await flux_client._async_list_kind(custom_api, OCI_CRD) == []
+
+            working["v1"] = ["new-repo"]  # Flux gets installed
+            now[0] += _api_module.MISSING_CRD_RECHECK_SECONDS + 1
+            assert await flux_client._async_list_kind(custom_api, OCI_CRD) == ["new-repo"]
+
+        assert OCI_KEY not in flux_client._missing_until
+
+    @pytest.mark.asyncio
+    async def test_cached_version_removed_by_an_upgrade_is_rediscovered(self):
+        """v1beta2 was cached; the cluster is upgraded and now serves only v1."""
+        working = {"v1beta2": ["repo"]}
+        flux_client, calls = _client_listing(working)
+        flux_client._resolved_versions[OCI_KEY] = "v1beta2"
+        apis_api, custom_api = _discovery(
+            [_api_group("source.toolkit.fluxcd.io", ["v1"], "v1")],
+            {("source.toolkit.fluxcd.io", "v1"): ["ocirepositories"]},
+        )
+
+        del working["v1beta2"]
+        working["v1"] = ["repo"]
+        with patch.object(_api_module, "ApisApi", return_value=apis_api):
+            result = await flux_client._async_list_kind(custom_api, OCI_CRD)
+
+        assert result == ["repo"]
+        assert calls == ["v1beta2", "v1"]
+        assert flux_client._resolved_versions[OCI_KEY] == "v1"
+
+    @pytest.mark.asyncio
+    async def test_cached_version_is_dropped_when_the_crd_is_removed(self):
+        flux_client, calls = _client_listing({})
+        flux_client._resolved_versions[OCI_KEY] = "v1beta2"
+        apis_api, custom_api = _no_flux_cluster()
+
+        with patch.object(_api_module, "ApisApi", return_value=apis_api):
+            assert await flux_client._async_list_kind(custom_api, OCI_CRD) == []
+
+        assert OCI_KEY not in flux_client._resolved_versions
+        assert OCI_KEY in flux_client._missing_until
+
+    @pytest.mark.asyncio
+    async def test_404_for_a_served_version_is_not_cached_as_missing(self):
+        """The kind exists at v1, so the 404 is about something else (namespace)."""
+        flux_client, calls = _client_listing({})
+        apis_api, custom_api = _discovery(
+            [_api_group("source.toolkit.fluxcd.io", ["v1"], "v1")],
+            {("source.toolkit.fluxcd.io", "v1"): ["ocirepositories"]},
+        )
+
+        with patch.object(_api_module, "ApisApi", return_value=apis_api):
+            assert await flux_client._async_list_kind(custom_api, OCI_CRD) == []
+            assert await flux_client._async_list_kind(custom_api, OCI_CRD) == []
+
+        # Tried again on the next poll, no retry loop within one poll
+        assert calls == ["v1", "v1"]
+        assert OCI_KEY not in flux_client._missing_until
+        assert OCI_KEY not in flux_client._resolved_versions
+
+    @pytest.mark.asyncio
+    async def test_discovery_failure_is_not_treated_as_missing(self, caplog):
+        """A 403 on discovery warns once and the kind is tried again next poll."""
+        flux_client, calls = _client_listing({})
+        apis_api, custom_api = _no_flux_cluster()
+        apis_api.get_api_versions = AsyncMock(side_effect=ApiException(status=403))
+
+        with (
+            patch.object(_api_module, "ApisApi", return_value=apis_api),
+            caplog.at_level(logging.DEBUG, logger=_api_module.__name__),
+        ):
+            assert await flux_client._async_list_kind(custom_api, OCI_CRD) == []
+            assert await flux_client._async_list_kind(custom_api, OCI_CRD) == []
+
+        assert calls == ["v1", "v1"]
+        assert OCI_KEY not in flux_client._missing_until
+        warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert len(warnings) == 1
+        assert "could not be looked up" in warnings[0].getMessage()
+
+    @pytest.mark.asyncio
+    async def test_discovery_failure_on_one_version_is_not_treated_as_missing(self):
+        flux_client, calls = _client_listing({})
+        apis_api, custom_api = _discovery(
+            [_api_group("source.toolkit.fluxcd.io", ["v1"], "v1")], {}
+        )
+        custom_api.get_api_resources = AsyncMock(side_effect=ApiException(status=500))
+
+        with patch.object(_api_module, "ApisApi", return_value=apis_api):
+            assert await flux_client._async_list_kind(custom_api, OCI_CRD) == []
+
+        assert OCI_KEY not in flux_client._missing_until
+
+    @pytest.mark.asyncio
+    async def test_non_404_error_is_raised(self):
+        flux_client = FluxKubernetesClient(hass=MagicMock(), access_mode="kubeconfig")
+        flux_client._api_client = object()
+        flux_client._async_list_flux_resource = AsyncMock(
+            side_effect=ApiException(status=403)
+        )
+        apis_api, custom_api = _no_flux_cluster()
+
+        with (
+            patch.object(_api_module, "ApisApi", return_value=apis_api),
+            pytest.raises(ApiException),
+        ):
+            await flux_client._async_list_kind(custom_api, OCI_CRD)
+
+        apis_api.get_api_versions.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_api_groups_are_fetched_once_per_poll(self):
+        """Twelve missing kinds cost one /apis request, not twelve."""
+        flux_client = FluxKubernetesClient(hass=MagicMock(), access_mode="kubeconfig")
+        flux_client._api_client = object()
+        apis_api, custom_api = _no_flux_cluster()
+
+        with (
+            patch.object(_api_module, "CustomObjectsApi", return_value=custom_api),
+            patch.object(_api_module, "ApisApi", return_value=apis_api),
+            patch.object(
+                flux_client,
+                "_async_list_flux_resource",
+                side_effect=ApiException(status=404),
+            ),
+            patch.object(
+                flux_client,
+                "async_get_flux_controllers",
+                new_callable=AsyncMock,
+                return_value=[],
+            ),
+        ):
+            await flux_client.async_get_all_flux_resources()
+            assert apis_api.get_api_versions.await_count == 1
+            await flux_client.async_get_all_flux_resources()
+
+        # Second poll: every kind is inside its recheck window
+        assert apis_api.get_api_versions.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_namespace_and_label_selector_are_kept_on_the_retry(self):
+        flux_client = FluxKubernetesClient(
+            hass=MagicMock(),
+            access_mode="kubeconfig",
+            namespace="apps",
+            label_selector="team=a",
+        )
+        flux_client._api_client = object()
+        apis_api, custom_api = _discovery(
+            [_api_group("source.toolkit.fluxcd.io", ["v1beta2"], "v1beta2")],
+            {("source.toolkit.fluxcd.io", "v1beta2"): ["ocirepositories"]},
+        )
+
+        async def _list_namespaced(group, version, namespace, plural, **kwargs):
+            if version != "v1beta2":
+                raise ApiException(status=404)
+            return {"items": [{"metadata": {"name": "r", "namespace": namespace}}]}
+
+        custom_api.list_namespaced_custom_object = AsyncMock(side_effect=_list_namespaced)
+
+        with patch.object(_api_module, "ApisApi", return_value=apis_api):
+            result = await flux_client._async_list_kind(custom_api, OCI_CRD)
+
+        assert [r.name for r in result] == ["r"]
+        for call in custom_api.list_namespaced_custom_object.await_args_list:
+            assert call.kwargs["namespace"] == "apps"
+            assert call.kwargs["label_selector"] == "team=a"
+        assert custom_api.list_namespaced_custom_object.await_count == 2
 
 
 class TestAsyncInit:

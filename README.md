@@ -19,6 +19,7 @@ A custom Home Assistant integration that monitors **FluxCD resources in Kubernet
   - [Troubleshooting](#troubleshooting)
 - [Features](#features)
 - [Companion Lovelace Card](#companion-lovelace-card)
+- [Supported Flux versions](#supported-flux-versions)
 - [Resource Categories](#resource-categories)
 - [Sensor States](#sensor-states)
 - [Entity Attributes and Diagnostic Sensors](#entity-attributes-and-diagnostic-sensors)
@@ -37,7 +38,7 @@ A custom Home Assistant integration that monitors **FluxCD resources in Kubernet
 |---|---|
 | Home Assistant 2024.9.1 or newer | Any install type (OS, Container, Supervised, Core) |
 | Python 3.11+ | Already bundled with supported Home Assistant versions |
-| A Kubernetes cluster running FluxCD | Flux v2 CRDs; the Flux Operator is optional |
+| A Kubernetes cluster running FluxCD | Built against the Flux v2.10 CRDs; see [Supported Flux versions](#supported-flux-versions). The Flux Operator is optional |
 | Network access to the Kubernetes API server | From the machine running Home Assistant |
 | `kubernetes-asyncio` | Installed automatically by Home Assistant |
 
@@ -111,7 +112,7 @@ In each directory the first match of `config`, `kubeconfig`, `kubeconfig.yaml`, 
 
 ### Step 3 — Apply the Kubernetes RBAC
 
-The integration only needs read-only access to FluxCD resources. Apply the included manifest:
+The integration only needs read-only access. First edit the service account in **both** bindings in `rbac.yaml` (the `ClusterRoleBinding` and the `RoleBinding`) to match the one Home Assistant authenticates as — the default is `home-assistant` in the `default` namespace. Then apply the manifest:
 
 ```bash
 kubectl apply -f rbac.yaml
@@ -119,27 +120,15 @@ kubectl apply -f rbac.yaml
 
 This creates a `ClusterRole` named `fluxcd-hass-reader` with `get`, `list`, and `watch` permissions on:
 
-- `gitrepositories`, `helmrepositories`, `helmcharts`, `buckets`, `ocirepositories`, `artifactgenerators`, `externalartifacts` (`source.toolkit.fluxcd.io`)
+- `gitrepositories`, `helmrepositories`, `helmcharts`, `buckets`, `ocirepositories`, `externalartifacts` (`source.toolkit.fluxcd.io`)
+- `artifactgenerators` (`source.extensions.fluxcd.io`)
 - `kustomizations` (`kustomize.toolkit.fluxcd.io`)
 - `helmreleases` (`helm.toolkit.fluxcd.io`)
 - `fluxinstances`, `resourcesets`, `resourcesetinputproviders` (`fluxcd.controlplane.io`)
 
-Edit the `ClusterRoleBinding` subject at the bottom of `rbac.yaml` to match the service account Home Assistant authenticates as (the default is `home-assistant` in the `default` namespace).
+It also creates a `Role` named `fluxcd-hass-controllers-reader` in the `flux-system` namespace with `get` and `list` on `deployments` (`apps`). That is what **controller monitoring** (source-controller, kustomize-controller, etc.) reads, and it is limited to that one namespace. If you do not want controller entities, delete the `Role` and its `RoleBinding` from the manifest; the integration still starts without them.
 
-> **Controller monitoring** (source-controller, kustomize-controller, etc.) additionally
-> requires `get` and `list` on `deployments` in the `apps` API group. Without it the
-> integration still starts, but no controller entities appear. Add this rule to the
-> ClusterRole in `rbac.yaml` to enable it:
->
-> ```yaml
-> - apiGroups:
->     - apps
->   resources:
->     - deployments
->   verbs:
->     - get
->     - list
-> ```
+> **Upgrading from an older `rbac.yaml`?** Apply the new one. `ArtifactGenerator` moved to its own API group, and the Deployments rule is now included instead of being a manual step.
 
 ### Step 4 — Add the integration in Home Assistant
 
@@ -165,8 +154,8 @@ You can add the integration more than once — for example one entry per namespa
 | *No kubeconfig file was found* | The error names the exact path it looked for, including what `~` or `$VARS` expanded to — check that against where you actually put the file. Otherwise copy the file to `/config/kubeconfig` and use that. |
 | `~/.kube/config` doesn't work, but `/config/kubeconfig` does | Expected on HA OS, Supervised, and Container — see [Where to put the kubeconfig file](#where-to-put-the-kubeconfig-file). `~` resolves inside the Home Assistant container itself, which none of the file-access add-ons can reach. `/config/kubeconfig` is the reliable path on every install type. |
 | *Failed to connect to the Kubernetes cluster* | The kubeconfig was found but the cluster could not be reached. Check the API server URL, the certificate, and that the credentials have not expired. |
-| No controller entities | Add the `apps`/`deployments` RBAC rule from [Step 3](#step-3--apply-the-kubernetes-rbac). |
-| A resource type is missing | That CRD is not installed in the cluster; it is skipped silently (visible at debug level). |
+| No controller entities | Apply the current `rbac.yaml` — it includes the `flux-system` Deployments `Role` — and check the service account in its `RoleBinding` ([Step 3](#step-3--apply-the-kubernetes-rbac)). |
+| A resource type is missing | Turn on debug logging (below) and look for that type. *"CRD is not available on this cluster"* means it is not installed: it is skipped and checked again every 10 minutes (`ArtifactGenerator` needs the optional `source-watcher` component). A warning *"Failed to fetch … resources"* is usually missing permissions: re-apply the current `rbac.yaml`. A warning that the API versions *"could not be looked up"* means the cluster refused the version lookup; it is tried again on the next poll. If you set a **Namespace**, check that it exists. |
 
 Enable debug logging to see which kubeconfig file was chosen and which resources were fetched:
 
@@ -184,7 +173,8 @@ logger:
 - **DataUpdateCoordinator** for efficient polling
 - **Config flow** for easy UI-based setup
 - Monitors **12 FluxCD CRD resource types** across Sources and Deployments
-- **Controller monitoring** — monitors FluxCD controller Deployments (source-controller, kustomize-controller, helm-controller, notification-controller, image-reflector-controller, image-automation-controller)
+- **Controller monitoring** — monitors FluxCD controller Deployments (source-controller, kustomize-controller, helm-controller, notification-controller, image-reflector-controller, image-automation-controller, source-watcher)
+- **Follows the API version your cluster serves** — if a resource is not served at the version this integration expects, it asks the cluster which version to use
 - Supports **in-cluster** and **kubeconfig** authentication
 - **Namespace scoping** — monitor a single namespace or all namespaces
 - **Label selector** filtering for targeted monitoring
@@ -199,19 +189,25 @@ It is built to work alongside this integration and enhances the monitoring exper
 
 Repository: [fluxcd-topology-card on GitHub](https://github.com/dawg-io/fluxcd-topology-card)
 
+## Supported Flux versions
+
+The resource definitions are checked against the CRDs shipped with **Flux v2.10** and **Flux Operator v0.65**.
+
+Each resource is first requested at the API version in the tables below. If the cluster answers "not found" for that version, the integration asks the cluster which version it does serve and uses that from then on, so an older or newer Flux release keeps working when only the API version differs. The version in use is written to the log at info level when it differs.
+
 ## Resource Categories
 
 ### Sources
 
 | Resource | API Group / Version | Purpose |
 |---|---|---|
-| ArtifactGenerator | `source.toolkit.fluxcd.io/v1beta2` | Generate artifacts from various inputs |
+| ArtifactGenerator | `source.extensions.fluxcd.io/v1beta1` | Combine or split sources into ExternalArtifacts (needs the optional `source-watcher` component) |
 | Bucket | `source.toolkit.fluxcd.io/v1` | S3-compatible bucket source |
-| ExternalArtifact | `source.toolkit.fluxcd.io/v1beta2` | External artifact reference |
+| ExternalArtifact | `source.toolkit.fluxcd.io/v1` | Artifact produced by an ArtifactGenerator or a third-party controller |
 | GitRepository | `source.toolkit.fluxcd.io/v1` | Source sync status, last fetched commit |
 | HelmChart | `source.toolkit.fluxcd.io/v1` | Helm chart source tracking |
 | HelmRepository | `source.toolkit.fluxcd.io/v1` | Helm repo sync status |
-| OCIRepository | `source.toolkit.fluxcd.io/v1beta2` | OCI artifact source |
+| OCIRepository | `source.toolkit.fluxcd.io/v1` | OCI artifact source |
 | ResourceSetInputProvider | `fluxcd.controlplane.io/v1` | Input provider for ResourceSets |
 
 ### Deployments
@@ -227,18 +223,20 @@ Repository: [fluxcd-topology-card on GitHub](https://github.com/dawg-io/fluxcd-t
 
 | Resource | Source | Purpose |
 |---|---|---|
-| ControllerComponent | Kubernetes Deployment (`apps/v1`) | FluxCD controller Deployment health (source-controller, kustomize-controller, helm-controller, notification-controller, image-reflector-controller, image-automation-controller) |
+| ControllerComponent | Kubernetes Deployment (`apps/v1`) | FluxCD controller Deployment health (source-controller, kustomize-controller, helm-controller, notification-controller, image-reflector-controller, image-automation-controller, source-watcher). Only the controllers installed in your cluster appear |
 
 ## Sensor States
 
 Each FluxCD resource is represented as a sensor entity with one of these states:
 
 - `ready` — The resource is reconciled and healthy
-- `not_ready` — The resource has a failing condition
-- `progressing` — The resource is actively reconciling (Reconciling condition is True)
+- `not_ready` — The resource has failed (`Ready` is `False`, or it is `Stalled`). This includes a failing resource that Flux keeps retrying
+- `progressing` — The resource is reconciling and has not failed (`Reconciling` is `True` while `Ready` is not yet known)
 - `suspended` — The resource is suspended (`spec.suspend: true`)
 - `degraded` — Some but not all controller replicas are available (ControllerComponent only)
 - `unknown` — The resource status cannot be determined
+
+> **Changed:** earlier versions reported a failing resource as `progressing` for as long as Flux kept retrying it. It now reports `not_ready`, which is what `flux get` shows. If an automation waits for `progressing` to spot trouble, switch it to `not_ready`.
 
 ## Entity Attributes and Diagnostic Sensors
 
@@ -253,7 +251,7 @@ Each FluxCD resource has a primary **Status** sensor with state attributes, plus
 - `suspended` — Whether the resource is suspended
 - `message` — Status message from the Ready condition
 - `reason` — Reason from the Ready condition
-- `reconcile_time` — Timestamp of the last reconciliation
+- `reconcile_time` — When the `Ready` condition last changed
 
 ### Common Diagnostic Sensors (all resource types)
 
@@ -288,17 +286,18 @@ Each FluxCD resource has a primary **Status** sensor with state attributes, plus
 ### HelmRelease
 
 **Primary attributes:**
-- `chart_name` / `chart_version` — Helm chart details
+- `chart_name` — Chart name from the spec; for a `spec.chartRef` release, the name from the latest Helm release
+- `chart_version` — Version (or version range) the spec asks for; when the spec sets none, the version of the currently deployed release
 - `source` — Formatted source reference
-- `source_ref_kind` / `source_ref_name` / `source_ref_namespace` — Chart source reference (for inline `spec.chart.spec.sourceRef`)
-- `chart_ref_kind` / `chart_ref_name` / `chart_ref_namespace` — Direct HelmChart reference (Flux v2.3+ `spec.chartRef`)
+- `source_ref_kind` / `source_ref_name` / `source_ref_namespace` — Chart source reference (for inline `spec.chart.spec.sourceRef`: HelmRepository, GitRepository or Bucket)
+- `chart_ref_kind` / `chart_ref_name` / `chart_ref_namespace` — Direct chart reference (`spec.chartRef`: OCIRepository, HelmChart or ExternalArtifact)
 - `source_entity_id` / `source_device_id` — Resolved HA entity/device for the source
-- `chart_entity_id` / `chart_device_id` — Resolved HA entity/device for the HelmChart (when `chart_ref_kind` is set)
+- `chart_entity_id` / `chart_device_id` — Resolved HA entity/device for the referenced chart (when `chart_ref_kind` is set)
 - `summary` — Human-readable summary
 
 **Diagnostic sensors:**
 - `Interval` — Reconciliation interval
-- `Last Applied Revision` — Last applied chart revision
+- `Last Applied Revision` — Chart version of the currently deployed Helm release, read from `status.history`. Empty when nothing is deployed (failed first install, uninstalled)
 
 ### HelmRepository
 
@@ -356,7 +355,7 @@ Each FluxCD resource has a primary **Status** sensor with state attributes, plus
 - `distribution_version` — Flux distribution version
 - `distribution_registry` — Flux distribution registry
 - `cluster_domain` — Cluster domain
-- `summary` — Human-readable summary (e.g., `"FluxCD v2.3.0"`)
+- `summary` — Human-readable summary (e.g., `"FluxCD 2.x"`)
 
 **Diagnostic sensors:**
 - `Last Applied Revision` — Last successfully applied revision
@@ -364,37 +363,43 @@ Each FluxCD resource has a primary **Status** sensor with state attributes, plus
 ### ResourceSet
 
 **Primary attributes:**
-- `source` — Formatted input reference
-- `source_ref_kind` / `source_ref_name` — Input reference details
-- `source_entity_id` / `source_device_id` — Resolved HA entity/device for the input provider
+- `input_providers` — Every entry of `spec.inputsFrom`: `ResourceSetInputProvider/<name>` for a named provider, `ResourceSetInputProvider (selector)` for one chosen by label
+- `source` — The first named input provider
+- `source_ref_kind` / `source_ref_name` — That provider's reference details
+- `source_entity_id` / `source_device_id` — Resolved HA entity/device for that provider
 - `summary` — Human-readable summary
 
 **Diagnostic sensors:**
-- `Interval` — Reconciliation interval
+- `Interval` — Value of the `fluxcd.controlplane.io/reconcileEvery` annotation; unknown when the annotation is not set
 
 ### ArtifactGenerator
 
+**Primary attributes:**
+- `sources` — The sources it reads, e.g. `GitRepository/app-repo`
+- `artifacts` — Names of the artifacts it is configured to produce
+- `summary` — Human-readable summary
+
 **Diagnostic sensors:**
-- `Interval` — Generation interval
-- `Artifact Revision` — Generated artifact revision
+- `Generated Artifacts` — Number of ExternalArtifacts it currently manages
 
 ### ExternalArtifact
 
 **Primary attributes:**
-- `url` — External artifact URL
+- `source` — The object that produces the artifact, e.g. `ArtifactGenerator/my-generator`
+- `source_ref_kind` / `source_ref_name` / `source_ref_namespace` — That object's reference details
+- `source_entity_id` / `source_device_id` — Resolved HA entity/device for it
 - `summary` — Human-readable summary
 
 **Diagnostic sensors:**
-- `Interval` — Fetch interval
-- `Artifact Revision` — Fetched artifact revision
+- `Artifact Revision` — Revision of the stored artifact
 
 ### ResourceSetInputProvider
 
 **Primary attributes:**
-- `source` — Formatted resource reference
-- `summary` — Human-readable summary derived from the source
-- `source_ref_kind` / `source_ref_name` / `source_ref_namespace` — Resource reference details
-- `source_entity_id` / `source_device_id` — Resolved HA entity/device for the referenced resource
+- `provider_type` — Provider type (`Static`, `GitHubPullRequest`, `OCIArtifactTag`, …)
+- `url` — URL the provider reads from (not set for `Static` and `ExternalArtifact` providers)
+- `exported_inputs` — Number of inputs it currently exports
+- `summary` — Human-readable summary
 
 ### ControllerComponent
 
@@ -404,7 +409,7 @@ FluxCD controller Deployments (e.g., source-controller, kustomize-controller) ar
 - `desired_replicas` — Expected number of replicas
 - `ready_replicas` — Currently ready replicas
 - `available_replicas` — Currently available replicas
-- `version` — Container image tag (e.g., `v2.3.0`)
+- `version` — Container image tag (e.g., `v1.10.3`)
 
 **Diagnostic sensors:**
 - `Ready Condition` — Boolean value of the `Ready` condition (may be `unknown` if the Deployment only exposes `Available`/`Progressing` conditions)
@@ -421,11 +426,11 @@ Resources carry a `category` attribute that is exposed as a sensor attribute:
 
 - **Sources** — Resources that define where configuration comes from (GitRepository, HelmRepository, HelmChart, Bucket, OCIRepository, ArtifactGenerator, ExternalArtifact, ResourceSetInputProvider)
 - **Deployments** — Resources that apply configuration to the cluster (FluxInstance, HelmRelease, Kustomization, ResourceSet)
-- **Controllers** — FluxCD controller Deployments (source-controller, kustomize-controller, helm-controller, notification-controller, image-reflector-controller, image-automation-controller)
+- **Controllers** — FluxCD controller Deployments (source-controller, kustomize-controller, helm-controller, notification-controller, image-reflector-controller, image-automation-controller, source-watcher)
 
 ### Querying FluxCD Resources
 
-The integration uses `kubernetes_asyncio.client.CustomObjectsApi` to explicitly fetch each FluxCD resource kind:
+The integration uses `kubernetes_asyncio.client.CustomObjectsApi` to explicitly fetch each FluxCD resource kind. A kind that answers "not found" is looked up through API discovery (see [Supported Flux versions](#supported-flux-versions)); one that is not installed at all is skipped and checked again after 10 minutes.
 
 - **Namespaced queries**: `list_namespaced_custom_object(group, version, namespace, plural)`
 - **Cluster-wide queries**: `list_cluster_custom_object(group, version, plural)`
@@ -458,11 +463,14 @@ Example device names:
 FluxCD resources store status in `status.conditions` as a list of condition objects. The integration:
 
 1. Parses all conditions from the resource status
-2. Finds the `Ready` condition
-3. Checks for an active `Reconciling` condition to detect `progressing` state
-4. Maps `status: "True"` → `ready`, `status: "False"` → `not_ready`, otherwise → `unknown`
-5. Overrides with `suspended` when `spec.suspend: true`
-6. Extracts kind-specific attributes from `.spec` and `.status`
+2. Finds the `Ready` condition: `status: "True"` → `ready`, `status: "False"` → `not_ready`
+3. Otherwise, a `Stalled` condition that is `True` → `not_ready`
+4. Otherwise, a `Reconciling` condition that is `True` → `progressing`
+5. Otherwise → `unknown`
+6. Overrides with `suspended` when `spec.suspend: true`
+7. Extracts kind-specific attributes from `.spec` and `.status`
+
+Flux sets `Ready` to `Unknown` while it works on a change, so `Ready: False` always means a failure — also while Flux retries it (`Reconciling: True` with reason `ProgressingWithRetry`).
 
 For controller Deployments, status is derived from replica counts and the Deployment's `Available`/`Progressing` conditions.
 
@@ -488,13 +496,13 @@ Show the ready state of several FluxCD resources at a glance:
 type: glance
 title: FluxCD Status
 entities:
-  - entity: sensor.flux_system_flux_system_status
+  - entity: sensor.flux_system_flux_system_kustomizations_status
     name: flux-system
-  - entity: sensor.flux_system_bitnami_status
+  - entity: sensor.flux_system_bitnami_helm_repositories_status
     name: bitnami
-  - entity: sensor.default_podinfo_status
+  - entity: sensor.default_podinfo_helm_releases_status
     name: podinfo
-  - entity: sensor.default_apps_status
+  - entity: sensor.default_apps_kustomizations_status
     name: apps
 ```
 
@@ -506,13 +514,13 @@ List deployment resources with their current state and key attributes:
 type: entities
 title: FluxCD Deployments
 entities:
-  - entity: sensor.flux_system_flux_system_status
+  - entity: sensor.flux_system_flux_system_kustomizations_status
     name: flux-system (Kustomization)
-  - entity: sensor.default_apps_status
+  - entity: sensor.default_apps_kustomizations_status
     name: apps (Kustomization)
-  - entity: sensor.default_podinfo_status
+  - entity: sensor.default_podinfo_helm_releases_status
     name: podinfo (HelmRelease)
-  - entity: sensor.flux_system_flux_status
+  - entity: sensor.flux_system_flux_flux_instances_status
     name: flux (FluxInstance)
 ```
 
@@ -524,10 +532,10 @@ Display a card only when one or more resources are in the `not_ready` state:
 type: entity-filter
 title: FluxCD Issues
 entities:
-  - sensor.flux_system_flux_system_status
-  - sensor.flux_system_bitnami_status
-  - sensor.default_apps_status
-  - sensor.default_podinfo_status
+  - sensor.flux_system_flux_system_kustomizations_status
+  - sensor.flux_system_bitnami_helm_repositories_status
+  - sensor.default_apps_kustomizations_status
+  - sensor.default_podinfo_helm_releases_status
 state_filter:
   - not_ready
 card:
@@ -544,26 +552,26 @@ Show a detailed alert card only when a specific resource is not ready:
 type: conditional
 conditions:
   - condition: state
-    entity: sensor.flux_system_flux_system_status
+    entity: sensor.flux_system_flux_system_kustomizations_status
     state: not_ready
 card:
   type: entities
   title: "⚠️ FluxCD Alert: flux-system/flux-system"
   entities:
-    - entity: sensor.flux_system_flux_system_status
+    - entity: sensor.flux_system_flux_system_kustomizations_status
       name: Status
     - type: attribute
-      entity: sensor.flux_system_flux_system_status
+      entity: sensor.flux_system_flux_system_kustomizations_status
       attribute: message
       name: Message
     - type: attribute
-      entity: sensor.flux_system_flux_system_status
+      entity: sensor.flux_system_flux_system_kustomizations_status
       attribute: reason
       name: Reason
     - type: attribute
-      entity: sensor.flux_system_flux_system_status
+      entity: sensor.flux_system_flux_system_kustomizations_status
       attribute: reconcile_time
-      name: Last Reconcile
+      name: Last status change
 ```
 
 ### Markdown Card — Formatted Status Table
@@ -576,10 +584,10 @@ title: FluxCD Summary
 content: |
   | Resource | Kind | Status |
   |----------|------|--------|
-  | flux-system/flux-system | Kustomization | {{ states('sensor.flux_system_flux_system_status') }} |
-  | flux-system/bitnami | HelmRepository | {{ states('sensor.flux_system_bitnami_status') }} |
-  | default/apps | Kustomization | {{ states('sensor.default_apps_status') }} |
-  | default/podinfo | HelmRelease | {{ states('sensor.default_podinfo_status') }} |
+  | flux-system/flux-system | Kustomization | {{ states('sensor.flux_system_flux_system_kustomizations_status') }} |
+  | flux-system/bitnami | HelmRepository | {{ states('sensor.flux_system_bitnami_helm_repositories_status') }} |
+  | default/apps | Kustomization | {{ states('sensor.default_apps_kustomizations_status') }} |
+  | default/podinfo | HelmRelease | {{ states('sensor.default_podinfo_helm_releases_status') }} |
 ```
 
 ### Entities Card — GitRepository with Revision
@@ -606,7 +614,7 @@ entities:
 
 ### FluxCD Component Health Card
 
-Monitor the health of the core Flux controllers in your cluster. Flux installs controllers such as `source-controller`, `kustomize-controller`, `helm-controller`, and `notification-controller` as Kustomizations in the `flux-system` namespace. These appear as entities in this integration.
+Monitor the health of the core Flux controllers in your cluster. Flux runs controllers such as `source-controller`, `kustomize-controller`, `helm-controller`, and `notification-controller` as Deployments in the `flux-system` namespace. Each one appears as a `Flux Controller` device in this integration.
 
 The `FluxInstance` entity (if you use the [flux-operator](https://github.com/controlplaneio-fluxcd/flux-operator)) exposes the overall Flux distribution version and last applied revision.
 
@@ -618,10 +626,10 @@ title: FluxCD Component Health
 content: >
   ## FluxCD Controllers {% set ns = namespace(all_ready=true) %} {% set
   resources = [
-    ('source-controller',       states('sensor.flux_system_source_controller_status')),
-    ('kustomize-controller',    states('sensor.flux_system_kustomize_controller_status')),
-    ('helm-controller',         states('sensor.flux_system_helm_controller_status')),
-    ('notification-controller', states('sensor.flux_system_notification_controller_status')),
+    ('source-controller',       states('sensor.flux_system_source_controller_flux_controller_status')),
+    ('kustomize-controller',    states('sensor.flux_system_kustomize_controller_flux_controller_status')),
+    ('helm-controller',         states('sensor.flux_system_helm_controller_flux_controller_status')),
+    ('notification-controller', states('sensor.flux_system_notification_controller_flux_controller_status')),
   ] %}
 
   | Controller | Status |
@@ -640,53 +648,53 @@ content: >
   controllers need attention{% endif %}
 ```
 
-For a card that shows **last reconcile time and error messages** for each controller, combine status and attribute rows in an entities card:
+For a card that shows **when each controller's status last changed and its message** (`reconcile_time` is the time the `Available` condition last changed for a controller, and the time the `Ready` condition last changed for a Flux resource), combine status and attribute rows in an entities card:
 
 ```yaml
 type: entities
 title: FluxCD Controllers
 entities:
-  - entity: sensor.flux_system_source_controller_status
+  - entity: sensor.flux_system_source_controller_flux_controller_status
     name: Source Controller
   - type: attribute
-    entity: sensor.flux_system_source_controller_status
+    entity: sensor.flux_system_source_controller_flux_controller_status
     attribute: reconcile_time
-    name: "  Last Reconcile"
+    name: "  Last status change"
   - type: attribute
-    entity: sensor.flux_system_source_controller_status
+    entity: sensor.flux_system_source_controller_flux_controller_status
     attribute: message
     name: "  Message"
   - type: divider
-  - entity: sensor.flux_system_kustomize_controller_status
+  - entity: sensor.flux_system_kustomize_controller_flux_controller_status
     name: Kustomize Controller
   - type: attribute
-    entity: sensor.flux_system_kustomize_controller_status
+    entity: sensor.flux_system_kustomize_controller_flux_controller_status
     attribute: reconcile_time
-    name: "  Last Reconcile"
+    name: "  Last status change"
   - type: attribute
-    entity: sensor.flux_system_kustomize_controller_status
+    entity: sensor.flux_system_kustomize_controller_flux_controller_status
     attribute: message
     name: "  Message"
   - type: divider
-  - entity: sensor.flux_system_helm_controller_status
+  - entity: sensor.flux_system_helm_controller_flux_controller_status
     name: Helm Controller
   - type: attribute
-    entity: sensor.flux_system_helm_controller_status
+    entity: sensor.flux_system_helm_controller_flux_controller_status
     attribute: reconcile_time
-    name: "  Last Reconcile"
+    name: "  Last status change"
   - type: attribute
-    entity: sensor.flux_system_helm_controller_status
+    entity: sensor.flux_system_helm_controller_flux_controller_status
     attribute: message
     name: "  Message"
   - type: divider
-  - entity: sensor.flux_system_notification_controller_status
+  - entity: sensor.flux_system_notification_controller_flux_controller_status
     name: Notification Controller
   - type: attribute
-    entity: sensor.flux_system_notification_controller_status
+    entity: sensor.flux_system_notification_controller_flux_controller_status
     attribute: reconcile_time
-    name: "  Last Reconcile"
+    name: "  Last status change"
   - type: attribute
-    entity: sensor.flux_system_notification_controller_status
+    entity: sensor.flux_system_notification_controller_flux_controller_status
     attribute: message
     name: "  Message"
 ```
@@ -697,33 +705,31 @@ To also show the overall **FluxInstance** status (Flux Operator distribution ver
 type: entities
 title: Flux Operator Instance
 entities:
-  - entity: sensor.flux_system_flux_status
+  - entity: sensor.flux_system_flux_flux_instances_status
     name: Flux Instance
   - type: attribute
-    entity: sensor.flux_system_flux_status
+    entity: sensor.flux_system_flux_flux_instances_status
     attribute: distribution_version
     name: Distribution Version
-  - entity: sensor.flux_system_flux_last_applied_revision
+  - entity: sensor.flux_system_flux_flux_instances_last_applied_revision
     name: Last Applied Revision
   - type: attribute
-    entity: sensor.flux_system_flux_status
+    entity: sensor.flux_system_flux_flux_instances_status
     attribute: reconcile_time
-    name: Last Reconcile
+    name: Last status change
   - type: attribute
-    entity: sensor.flux_system_flux_status
+    entity: sensor.flux_system_flux_flux_instances_status
     attribute: message
     name: Message
 ```
 
-> **Note:** Controller Kustomization entity IDs depend on how Flux is installed in your cluster. If Flux was bootstrapped with the default names, the entities will follow the `sensor.flux_system_{controller_name}_kustomizations_status` pattern.
+> **Note:** Controller entity IDs come from the device name `flux-system/{controller_name} (Flux Controller)`, so they follow the pattern `sensor.flux_system_{controller_name}_flux_controller_status`. Home Assistant shows the exact IDs under **Settings → Devices & Services → FluxCD**; adjust the examples above to match.
 >
-> Controller **Deployment** entities (ControllerComponent kind) follow the pattern `sensor.flux_system_{controller_name}_flux_controller_status`.
->
-> To find your actual controller names, run:
+> To see which controllers run in your cluster:
 > ```bash
-> kubectl get kustomizations -n flux-system
+> kubectl get deployments -n flux-system
 > ```
-> Convert each name to a sensor entity ID by replacing hyphens and slashes with underscores, appending the resource type slug, and then `_status`. For example, a Kustomization named `helm-controller` in `flux-system` becomes `sensor.flux_system_helm_controller_kustomizations_status`.
+> Optional components such as `image-reflector-controller`, `image-automation-controller` and `source-watcher` only appear when they are installed.
 
 ## Project Structure
 
