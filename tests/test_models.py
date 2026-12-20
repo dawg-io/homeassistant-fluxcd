@@ -1950,3 +1950,150 @@ class TestFluxReportState:
         r = _report(spec)
         assert r.ready_status == "ready"
         assert r.extra_attributes["failing_resources"] == 0
+
+
+# --- #11: generation not observed, per-kind times ---
+
+def _with_generation(raw: dict, generation) -> dict:
+    raw["metadata"]["generation"] = generation
+    return raw
+
+
+class TestGenerationNotObserved:
+    """A ready resource whose spec changed since the controller last reported."""
+
+    def _parse(self, generation, observed, ready="True", kind="Kustomization", suspend=False):
+        raw = _make_raw_resource(
+            kind=kind,
+            conditions=[_make_condition(status=ready)],
+            status_extra={"observedGeneration": observed} if observed is not None else None,
+            spec={"suspend": True} if suspend else None,
+        )
+        return parse_flux_resource(_with_generation(raw, generation), kind)
+
+    def test_ready_but_behind_is_progressing(self):
+        res = self._parse(generation=5, observed=4)
+        assert res.ready_status == "progressing"
+        assert res.reason == "GenerationNotObserved"
+        assert "generation 5" in res.message and "generation 4" in res.message
+        assert res.generation == 5
+
+    def test_caught_up_stays_ready(self):
+        assert self._parse(generation=5, observed=5).ready_status == "ready"
+
+    def test_failure_stays_not_ready(self):
+        """Ready=False is not_ready even with a newer spec (TJ 2026-12-20)."""
+        res = self._parse(generation=5, observed=4, ready="False")
+        assert res.ready_status == "not_ready"
+        assert res.reason == "Succeeded"  # the condition's own reason is kept
+
+    def test_suspended_stays_suspended(self):
+        assert self._parse(generation=5, observed=4, suspend=True).ready_status == "suspended"
+
+    def test_missing_fields_change_nothing(self):
+        assert self._parse(generation=None, observed=4).ready_status == "ready"
+        assert self._parse(generation=5, observed=None).ready_status == "ready"
+        assert self._parse(generation="5", observed=4).ready_status == "ready"
+        assert self._parse(generation=True, observed=0).ready_status == "ready"
+
+    def test_kind_without_observed_generation(self):
+        """FluxInstance has no status.observedGeneration: never affected."""
+        assert self._parse(generation=7, observed=None, kind="FluxInstance").ready_status == "ready"
+
+
+class TestControllerGeneration:
+    def _parse(self, generation, observed, ready=1, available=1, desired=1):
+        raw = _make_deployment(
+            observed_generation=observed, ready_replicas=ready,
+            available_replicas=available, desired_replicas=desired,
+        )
+        raw["metadata"]["generation"] = generation
+        return parse_controller_deployment(raw)
+
+    def test_healthy_rollout_not_seen_is_progressing(self):
+        res = self._parse(generation=4, observed=3)
+        assert res.ready_status == "progressing"
+        assert res.reason == "GenerationNotObserved"
+
+    def test_unhealthy_stays_unhealthy(self):
+        assert self._parse(generation=4, observed=3, ready=0, available=0).ready_status == "not_ready"
+        assert self._parse(generation=4, observed=3, ready=1, available=1, desired=2).ready_status == "degraded"
+
+    def test_caught_up(self):
+        assert self._parse(generation=3, observed=3).ready_status == "ready"
+
+
+class TestTimeAttributes:
+    def test_kustomization_last_reconciled(self):
+        raw = _make_raw_resource(
+            kind="Kustomization",
+            conditions=[_make_condition()],
+            status_extra={"history": [
+                {"digest": "a", "lastReconciled": "2026-12-20T10:00:00Z", "lastReconciledStatus": "ReconciliationSucceeded"},
+                {"digest": "b", "lastReconciled": "2026-12-20T12:00:00Z", "lastReconciledStatus": "HealthCheckFailed"},
+            ]},
+        )
+        attrs = parse_flux_resource(raw, "Kustomization").extra_attributes
+        assert attrs["last_reconciled"] == "2026-12-20T12:00:00Z"
+        assert attrs["last_reconciled_status"] == "HealthCheckFailed"
+
+    def _newest(self, *times):
+        raw = _make_raw_resource(
+            kind="Kustomization",
+            conditions=[_make_condition()],
+            status_extra={"history": [
+                {"digest": str(i), "lastReconciled": t, "lastReconciledStatus": f"S{i}"}
+                for i, t in enumerate(times)
+            ]},
+        )
+        attrs = parse_flux_resource(raw, "Kustomization").extra_attributes
+        return attrs["last_reconciled"], attrs["last_reconciled_status"]
+
+    def test_fraction_of_a_second_is_later(self):
+        """As text, ...00Z sorts after ...00.5Z; as times it is earlier."""
+        assert self._newest("2026-01-01T00:00:00.5Z", "2026-01-01T00:00:00Z") == (
+            "2026-01-01T00:00:00.5Z",
+            "S0",
+        )
+
+    def test_offsets_are_compared_as_instants(self):
+        # 11:00+02:00 is 09:00Z, earlier than 10:00Z
+        assert self._newest("2026-12-20T11:00:00+02:00", "2026-12-20T10:00:00Z") == (
+            "2026-12-20T10:00:00Z",
+            "S1",
+        )
+
+    def test_nanoseconds_beyond_microseconds(self):
+        assert self._newest("2026-01-01T00:00:00.123456999Z", "2026-01-01T00:00:00.123456001Z") == (
+            "2026-01-01T00:00:00.123456999Z",
+            "S0",
+        )
+
+    def test_unparsable_times_are_skipped(self):
+        assert self._newest("not a time", "2026-12-20T10:00:00Z", "") == ("2026-12-20T10:00:00Z", "S1")
+        assert self._newest("garbage") == ("", "")
+
+    def test_no_history(self):
+        attrs = parse_flux_resource(_make_raw_resource(kind="ResourceSet"), "ResourceSet").extra_attributes
+        assert attrs["last_reconciled"] == ""
+
+    def test_helm_release_last_deployed(self):
+        raw = _make_raw_resource(
+            kind="HelmRelease",
+            status_extra={"history": [
+                {"version": 2, "status": "deployed", "chartVersion": "1.1.0", "lastDeployed": "2026-12-19T08:00:00Z"},
+                {"version": 1, "status": "superseded", "chartVersion": "1.0.0", "lastDeployed": "2026-12-01T08:00:00Z"},
+            ]},
+        )
+        assert parse_flux_resource(raw, "HelmRelease").extra_attributes["last_deployed"] == "2026-12-19T08:00:00Z"
+
+    def test_artifact_updated_at(self):
+        raw = _make_raw_resource(
+            kind="GitRepository",
+            status_extra={"artifact": {"revision": "main@sha1:abc", "lastUpdateTime": "2026-12-18T07:00:00Z"}},
+        )
+        assert parse_flux_resource(raw, "GitRepository").extra_attributes["artifact_updated_at"] == "2026-12-18T07:00:00Z"
+
+    def test_other_kinds_get_no_time_fields(self):
+        attrs = parse_flux_resource(_make_raw_resource(kind="Receiver"), "Receiver").extra_attributes
+        assert not {"last_reconciled", "last_deployed", "artifact_updated_at"} & set(attrs)

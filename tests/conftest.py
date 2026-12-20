@@ -47,6 +47,13 @@ _ha = _make_ha_stub("homeassistant")
 _ha_components = _make_ha_stub("homeassistant.components")
 _ha_sensor = _make_ha_stub("homeassistant.components.sensor")
 _ha_sensor.SensorEntity = object
+
+
+class _SensorDeviceClass:  # noqa: D101
+    ENUM = "enum"
+
+
+_ha_sensor.SensorDeviceClass = _SensorDeviceClass
 _ha_const = _make_ha_stub("homeassistant.const")
 
 

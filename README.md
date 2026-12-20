@@ -174,6 +174,12 @@ Open **Settings → Devices & Services → FluxCD** and click **Configure** on t
 | No controller entities | Apply the current `rbac.yaml` — it includes the `flux-system` Deployments `Role` — and check the service account in its `RoleBinding` ([Step 3](#step-3--apply-the-kubernetes-rbac)). If Flux runs in another namespace, set it as the **Controller Namespace** ([Changing settings later](#changing-settings-later)) and move the `Role` and `RoleBinding` there. |
 | A resource type is missing | Turn on debug logging (below) and look for that type. *"CRD is not available on this cluster"* means it is not installed: it is skipped and checked again every 10 minutes (`ArtifactGenerator` needs the optional `source-watcher` component; `ImageRepository`, `ImagePolicy` and `ImageUpdateAutomation` need the optional image controllers; `FluxInstance`, `ResourceSet`, `ResourceSetInputProvider` and `FluxReport` need the Flux Operator). A warning *"Failed to fetch … resources"* is usually missing permissions: re-apply the current `rbac.yaml`. A warning that the API versions *"could not be looked up"* means the cluster refused the version lookup; it is tried again on the next poll. If you set a **Namespace**, check that it exists. |
 
+#### Diagnostics download
+
+For a bug report, download the diagnostics: **Settings → Devices & Services → FluxCD → ⋮ → Download diagnostics** for the whole entry, or **Download diagnostics** on one resource's device page. The file holds the entry's settings (the kubeconfig path is replaced with `**REDACTED**`), the integration and `kubernetes-asyncio` versions, the last poll's result and the type of its error (never the error's text, which can hold the server address or file paths), which API versions are in use and which resource types were skipped, and for each resource its state, reason, message, conditions, generation and attributes.
+
+The kubeconfig's contents, its tokens and the API server address are never collected. Flux messages and attributes such as repository URLs are free text, though, and they are kept: credentials that look like credentials inside them are replaced with `**REDACTED**` on a best-effort basis: user names and passwords in URLs, URL query strings (signed links), whole `Authorization` values, `Bearer` / `Basic` / `Digest` / `Negotiate` / `NTLM` credentials, `token=`, `password=`, `secret=`-style pairs, and your kubeconfig path wherever it appears. A message can still hold something the scrubber does not recognise (an address, say), and resource names, namespaces and repository addresses stay, so read the file before posting it publicly.
+
 Enable debug logging to see which kubeconfig file was chosen and which resources were fetched:
 
 ```yaml
@@ -198,6 +204,7 @@ logger:
 - **Configurable scan interval**
 - **Settings can change later** with the **Configure** button
 - **Deleted resources are cleaned up** — their devices and entities go away instead of staying `unknown`
+- **Diagnostics download** for bug reports, with credentials scrubbed
 - **Grouped and per-resource-type fetch functions** for flexible querying
 
 ## Companion Lovelace Card
@@ -262,10 +269,12 @@ Each FluxCD resource is represented as a sensor entity with one of these states:
 
 - `ready` — The resource is reconciled and healthy
 - `not_ready` — The resource has failed (`Ready` is `False`, or it is `Stalled`). This includes a failing resource that Flux keeps retrying
-- `progressing` — The resource is reconciling and has not failed (`Reconciling` is `True` while `Ready` is not yet known)
+- `progressing` — The resource is reconciling and has not failed (`Reconciling` is `True` while `Ready` is not yet known), or it was ready but its spec changed and the controller has not reported on the new spec yet (reason `GenerationNotObserved`)
 - `suspended` — The resource is suspended (`spec.suspend: true`)
 - `degraded` — Something works but not everything: some but not all controller replicas are available (ControllerComponent), or Flux is healthy but some of its resources are failing (FluxReport)
 - `unknown` — The resource status cannot be determined
+
+The Status sensor is an **enum sensor**: Home Assistant knows the full list of states (`ready`, `not_ready`, `progressing`, `suspended`, `degraded`; `unknown` is Home Assistant's own "no value" state). The stored state values are the same as before, so automations, templates and `state:` conditions keep working; the UI shows them as words (*Ready*, *Not ready*, …), and the entity now carries `device_class: enum` and an `options` list.
 
 > **Changed:** earlier versions reported a failing resource as `progressing` for as long as Flux kept retrying it. It now reports `not_ready`, which is what `flux get` shows. If an automation waits for `progressing` to spot trouble, switch it to `not_ready`.
 
@@ -282,7 +291,14 @@ Each FluxCD resource has a primary **Status** sensor with state attributes, plus
 - `suspended` — Whether the resource is suspended
 - `message` — Status message from the Ready condition
 - `reason` — Reason from the Ready condition
-- `reconcile_time` — When the `Ready` condition last changed
+- `ready_changed_at` — When the `Ready` condition last changed (the `Available` condition for controllers)
+- `reconcile_time` — **Deprecated**, same value as `ready_changed_at`. Despite its name it was never the time of the last reconcile; it will be removed in a later release, so switch dashboards and automations to `ready_changed_at`
+
+Times Flux records itself, where the resource has them:
+
+- `last_reconciled`, `last_reconciled_status` — When the last reconciliation ran and how it ended (`Kustomization`, `FluxInstance`, `ResourceSet`; from `status.history`)
+- `last_deployed` — When Helm last deployed the newest release (`HelmRelease`; this changes on an install, upgrade or rollback, not on every reconcile)
+- `artifact_updated_at` — When the source's artifact last changed (`GitRepository`, `HelmRepository`, `HelmChart`, `Bucket`, `OCIRepository`, `ExternalArtifact`)
 
 ### Common Diagnostic Sensors (all resource types)
 
@@ -589,8 +605,9 @@ FluxCD resources store status in `status.conditions` as a list of condition obje
 3. Otherwise, a `Stalled` condition that is `True` → `not_ready`
 4. Otherwise, a `Reconciling` condition that is `True` → `progressing`
 5. Otherwise → `unknown`
-6. Overrides with `suspended` when `spec.suspend: true`
-7. Extracts kind-specific attributes from `.spec` and `.status`
+6. A `ready` resource whose `metadata.generation` is ahead of `status.observedGeneration` → `progressing` (reason `GenerationNotObserved`): its spec changed and the controller has not reported on the new one yet. Each Flux controller sets `observedGeneration` by its own rules (for example the Kustomization controller sets it when a reconcile ends), and kinds without the field (`FluxInstance`, `ResourceSet`, `ResourceSetInputProvider`, `ArtifactGenerator`, `ExternalArtifact`, `FluxReport`) are not checked. Failures and other states are left as they are
+7. Overrides with `suspended` when `spec.suspend: true`
+8. Extracts kind-specific attributes from `.spec` and `.status`
 
 Flux sets `Ready` to `Unknown` while it works on a change, so `Ready: False` always means a failure — also while Flux retries it (`Reconciling: True` with reason `ProgressingWithRetry`).
 
@@ -608,7 +625,7 @@ When the report's contents set the state, `reason` says why (`DistributionNotIns
 
 Relationship attributes (`source_entity_id`, `chart_entity_id`, …) are left out when the referenced resource is not tracked by the integration, for example because the **Namespace** or **Label Selector** setting leaves it out.
 
-For controller Deployments, status is derived from replica counts and the Deployment's `Available`/`Progressing` conditions.
+For controller Deployments, status is derived from replica counts and the Deployment's `Available`/`Progressing` conditions. A healthy controller whose Deployment changed (`metadata.generation` ahead of `status.observedGeneration`) shows `progressing` until Kubernetes picks the change up.
 
 ### Deleted resources
 
@@ -715,7 +732,7 @@ card:
       name: Reason
     - type: attribute
       entity: sensor.flux_system_flux_system_kustomizations_status
-      attribute: reconcile_time
+      attribute: ready_changed_at
       name: Last status change
 ```
 
@@ -793,7 +810,7 @@ content: >
   controllers need attention{% endif %}
 ```
 
-For a card that shows **when each controller's status last changed and its message** (`reconcile_time` is the time the `Available` condition last changed for a controller, and the time the `Ready` condition last changed for a Flux resource), combine status and attribute rows in an entities card:
+For a card that shows **when each controller's status last changed and its message** (`ready_changed_at` is the time the `Available` condition last changed for a controller, and the time the `Ready` condition last changed for a Flux resource), combine status and attribute rows in an entities card:
 
 ```yaml
 type: entities
@@ -803,7 +820,7 @@ entities:
     name: Source Controller
   - type: attribute
     entity: sensor.flux_system_source_controller_flux_controller_status
-    attribute: reconcile_time
+    attribute: ready_changed_at
     name: "  Last status change"
   - type: attribute
     entity: sensor.flux_system_source_controller_flux_controller_status
@@ -814,7 +831,7 @@ entities:
     name: Kustomize Controller
   - type: attribute
     entity: sensor.flux_system_kustomize_controller_flux_controller_status
-    attribute: reconcile_time
+    attribute: ready_changed_at
     name: "  Last status change"
   - type: attribute
     entity: sensor.flux_system_kustomize_controller_flux_controller_status
@@ -825,7 +842,7 @@ entities:
     name: Helm Controller
   - type: attribute
     entity: sensor.flux_system_helm_controller_flux_controller_status
-    attribute: reconcile_time
+    attribute: ready_changed_at
     name: "  Last status change"
   - type: attribute
     entity: sensor.flux_system_helm_controller_flux_controller_status
@@ -836,7 +853,7 @@ entities:
     name: Notification Controller
   - type: attribute
     entity: sensor.flux_system_notification_controller_flux_controller_status
-    attribute: reconcile_time
+    attribute: ready_changed_at
     name: "  Last status change"
   - type: attribute
     entity: sensor.flux_system_notification_controller_flux_controller_status
@@ -860,7 +877,7 @@ entities:
     name: Last Applied Revision
   - type: attribute
     entity: sensor.flux_system_flux_flux_instances_status
-    attribute: reconcile_time
+    attribute: ready_changed_at
     name: Last status change
   - type: attribute
     entity: sensor.flux_system_flux_flux_instances_status
@@ -886,6 +903,7 @@ custom_components/fluxcd_k8s/
 ├── config_flow.py     # Configuration UI flow and options flow (Configure)
 ├── settings.py        # Entry settings: options over setup data, namespace checks
 ├── stale.py           # Which devices to remove after their resource was deleted
+├── diagnostics.py     # Diagnostics download (entry and device), secrets scrubbed
 ├── coordinator.py     # DataUpdateCoordinator for polling
 ├── api.py             # Kubernetes API client with grouped/per-type fetch functions
 ├── kubeconfig.py      # Kubeconfig path expansion and default-location discovery

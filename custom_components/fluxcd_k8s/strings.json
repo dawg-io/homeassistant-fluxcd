@@ -62,5 +62,19 @@
     "abort": {
       "entry_removed": "This FluxCD entry was removed while the form was open."
     }
+  },
+  "entity": {
+    "sensor": {
+      "status": {
+        "name": "Status",
+        "state": {
+          "ready": "Ready",
+          "not_ready": "Not ready",
+          "progressing": "Progressing",
+          "suspended": "Suspended",
+          "degraded": "Degraded"
+        }
+      }
+    }
   }
 }
