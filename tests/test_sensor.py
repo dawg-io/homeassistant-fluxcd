@@ -399,3 +399,74 @@ class TestResolveRelationships:
             sensor_mod.dr = orig_dr
 
         assert result["chart_entity_id"] == "sensor.my_helmchart_status"
+
+
+# ---------------------------------------------------------------------------
+# Diagnostic sensor definitions
+# ---------------------------------------------------------------------------
+
+def _diagnostic_keys(kind: str) -> list[str]:
+    import fluxcd_k8s.sensor as sensor_mod
+
+    resource = _make_resource(kind, "thing", "flux-system")
+    coordinator = _FakeCoordinator()
+    coordinator.data = {kind: [resource]}
+    sensors = sensor_mod._create_diagnostic_sensors(coordinator, _FakeEntry(), resource)
+    return [s._attr_key for s in sensors]
+
+
+class TestDiagnosticSensorDefinitions:
+    def test_external_artifact_has_no_interval(self):
+        """ExternalArtifact has no spec.interval; only the artifact revision."""
+        assert _diagnostic_keys("ExternalArtifact") == [
+            "ready_condition",
+            "observed_generation",
+            "artifact_revision",
+        ]
+
+    def test_artifact_generator_reports_generated_artifacts(self):
+        assert _diagnostic_keys("ArtifactGenerator") == [
+            "ready_condition",
+            "observed_generation",
+            "artifact_count",
+        ]
+
+    def test_existing_kinds_keep_their_sensor_keys(self):
+        """Unique IDs are built from these keys, so they must not change."""
+        assert _diagnostic_keys("HelmRelease") == [
+            "ready_condition",
+            "observed_generation",
+            "interval",
+            "last_applied_revision",
+        ]
+        assert _diagnostic_keys("ResourceSet") == [
+            "ready_condition",
+            "observed_generation",
+            "interval",
+        ]
+        assert _diagnostic_keys("OCIRepository") == [
+            "ready_condition",
+            "observed_generation",
+            "interval",
+            "artifact_revision",
+        ]
+
+    def test_artifact_generator_count_is_the_sensor_value(self):
+        import fluxcd_k8s.sensor as sensor_mod
+
+        raw = {
+            "metadata": {"name": "split", "namespace": "flux-system"},
+            "spec": {},
+            "status": {
+                "inventory": [
+                    {"kind": "ExternalArtifact", "name": "a"},
+                    {"kind": "Namespace", "name": "team-a"},
+                ]
+            },
+        }
+        resource = parse_flux_resource(raw, "ArtifactGenerator")
+        coordinator = _FakeCoordinator()
+        coordinator.data = {"ArtifactGenerator": [resource]}
+        sensors = sensor_mod._create_diagnostic_sensors(coordinator, _FakeEntry(), resource)
+        by_key = {s._attr_key: s for s in sensors}
+        assert by_key["artifact_count"].native_value == 1

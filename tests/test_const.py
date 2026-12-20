@@ -54,21 +54,22 @@ class TestFluxCRDDefinitions:
 
     def test_ocirepository_crd(self):
         assert const.FLUX_OCIREPOSITORY["group"] == "source.toolkit.fluxcd.io"
-        assert const.FLUX_OCIREPOSITORY["version"] == "v1beta2"
+        assert const.FLUX_OCIREPOSITORY["version"] == "v1"
         assert const.FLUX_OCIREPOSITORY["plural"] == "ocirepositories"
         assert const.FLUX_OCIREPOSITORY["kind"] == "OCIRepository"
         assert const.FLUX_OCIREPOSITORY["category"] == const.CATEGORY_SOURCES
 
     def test_artifactgenerator_crd(self):
-        assert const.FLUX_ARTIFACTGENERATOR["group"] == "source.toolkit.fluxcd.io"
-        assert const.FLUX_ARTIFACTGENERATOR["version"] == "v1beta2"
+        # Reconciled by source-watcher, in its own API group
+        assert const.FLUX_ARTIFACTGENERATOR["group"] == "source.extensions.fluxcd.io"
+        assert const.FLUX_ARTIFACTGENERATOR["version"] == "v1beta1"
         assert const.FLUX_ARTIFACTGENERATOR["plural"] == "artifactgenerators"
         assert const.FLUX_ARTIFACTGENERATOR["kind"] == "ArtifactGenerator"
         assert const.FLUX_ARTIFACTGENERATOR["category"] == const.CATEGORY_SOURCES
 
     def test_externalartifact_crd(self):
         assert const.FLUX_EXTERNALARTIFACT["group"] == "source.toolkit.fluxcd.io"
-        assert const.FLUX_EXTERNALARTIFACT["version"] == "v1beta2"
+        assert const.FLUX_EXTERNALARTIFACT["version"] == "v1"
         assert const.FLUX_EXTERNALARTIFACT["plural"] == "externalartifacts"
         assert const.FLUX_EXTERNALARTIFACT["kind"] == "ExternalArtifact"
         assert const.FLUX_EXTERNALARTIFACT["category"] == const.CATEGORY_SOURCES
@@ -149,6 +150,7 @@ class TestFluxCRDDefinitions:
             "notification-controller",
             "image-reflector-controller",
             "image-automation-controller",
+            "source-watcher",
         }
         assert set(const.FLUX_CONTROLLER_NAMES) == expected
 
