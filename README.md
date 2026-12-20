@@ -108,7 +108,7 @@ In each directory the first match of `config`, `kubeconfig`, `kubeconfig.yaml`, 
 
 - Service account tokens, client certificates, and basic auth all work out of the box.
 - `exec:` credential plugins (`aws eks get-token`, `gke-gcloud-auth-plugin`, and similar) only work if that binary exists **inside** the Home Assistant container — usually it does not. Use a service account token instead (see the next step).
-- The API server address must be reachable from Home Assistant, and its certificate must validate — embed `certificate-authority-data` in the kubeconfig if you use a private CA.
+- The API server address must be reachable from Home Assistant, and its certificate must validate — embed `certificate-authority-data` in the kubeconfig if you use a private CA. `insecure-skip-tls-verify: true` in the kubeconfig turns the certificate check off (only for test clusters).
 
 ### Step 3 — Apply the Kubernetes RBAC
 
