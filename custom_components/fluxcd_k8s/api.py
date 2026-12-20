@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import logging
 import ssl
+import time
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
 from homeassistant.core import HomeAssistant
 from kubernetes_asyncio import client, config
-from kubernetes_asyncio.client import ApiClient, CustomObjectsApi
+from kubernetes_asyncio.client import ApiClient, ApisApi, CustomObjectsApi
 from kubernetes_asyncio.client.exceptions import ApiException
 
 from .const import (
@@ -31,6 +32,7 @@ from .const import (
     FLUX_RESOURCESET,
     FLUX_RESOURCESETINPUTPROVIDER,
     FLUX_SOURCES,
+    MISSING_CRD_RECHECK_SECONDS,
 )
 from .kubeconfig import (
     KubeconfigNotFound,
@@ -80,6 +82,16 @@ class FluxKubernetesClient:
         self._namespace = namespace
         self._label_selector = label_selector
         self._api_client: ApiClient | None = None
+        # (group, plural) -> API version the cluster serves, when it differs
+        # from the one in const.py
+        self._resolved_versions: dict[tuple[str, str], str] = {}
+        # (group, plural) -> monotonic time until which a kind confirmed as
+        # not installed is skipped
+        self._missing_until: dict[tuple[str, str], float] = {}
+        # Kinds whose discovery failure was already reported
+        self._discovery_warned: set[tuple[str, str]] = set()
+        # API group -> served versions, fetched at most once per poll
+        self._api_groups: dict[str, list[str]] | None = None
 
     async def async_init(self) -> None:
         """Initialize the Kubernetes API client.
@@ -269,30 +281,11 @@ class FluxKubernetesClient:
 
         custom_api = CustomObjectsApi(self._api_client)
         all_resources: list[FluxResource] = []
+        self._api_groups = None
 
         for flux_crd in FLUX_RESOURCES:
             try:
-                resources = await self._async_list_flux_resource(
-                    custom_api,
-                    group=flux_crd["group"],
-                    version=flux_crd["version"],
-                    plural=flux_crd["plural"],
-                    kind=flux_crd["kind"],
-                    category=flux_crd["category"],
-                )
-                all_resources.extend(resources)
-            except ApiException as exc:
-                if exc.status == 404:
-                    _LOGGER.debug(
-                        "%s CRD is not available on this cluster, skipping",
-                        flux_crd["kind"],
-                    )
-                else:
-                    _LOGGER.warning(
-                        "Failed to fetch %s resources, skipping",
-                        flux_crd["kind"],
-                        exc_info=True,
-                    )
+                all_resources.extend(await self._async_list_kind(custom_api, flux_crd))
             except Exception:
                 _LOGGER.warning(
                     "Failed to fetch %s resources, skipping",
@@ -420,18 +413,11 @@ class FluxKubernetesClient:
 
         custom_api = CustomObjectsApi(self._api_client)
         results: list[FluxResource] = []
+        self._api_groups = None
 
         for flux_crd in crd_list:
             try:
-                resources = await self._async_list_flux_resource(
-                    custom_api,
-                    group=flux_crd["group"],
-                    version=flux_crd["version"],
-                    plural=flux_crd["plural"],
-                    kind=flux_crd["kind"],
-                    category=flux_crd["category"],
-                )
-                results.extend(resources)
+                results.extend(await self._async_list_kind(custom_api, flux_crd))
             except Exception:
                 _LOGGER.warning(
                     "Failed to fetch %s resources, skipping",
@@ -449,15 +435,9 @@ class FluxKubernetesClient:
             await self.async_init()
 
         custom_api = CustomObjectsApi(self._api_client)
+        self._api_groups = None
         try:
-            return await self._async_list_flux_resource(
-                custom_api,
-                group=flux_crd["group"],
-                version=flux_crd["version"],
-                plural=flux_crd["plural"],
-                kind=flux_crd["kind"],
-                category=flux_crd["category"],
-            )
+            return await self._async_list_kind(custom_api, flux_crd)
         except Exception:
             _LOGGER.warning(
                 "Failed to fetch %s resources",
@@ -465,6 +445,149 @@ class FluxKubernetesClient:
                 exc_info=True,
             )
             return []
+
+    async def _async_list_kind(
+        self, custom_api: CustomObjectsApi, flux_crd: dict[str, str]
+    ) -> list[FluxResource]:
+        """List one resource kind, following the API version the cluster serves.
+
+        The version from const.py (or one found earlier) is tried first, so the
+        normal case costs a single request.  A 404 means that version is not
+        served: the cluster is then asked which versions it does serve, and the
+        answer is remembered.  A kind that is confirmed as not installed is
+        skipped for MISSING_CRD_RECHECK_SECONDS before it is checked again.
+
+        Returns an empty list when the kind is not installed.  Errors other
+        than 404 are raised to the caller.
+        """
+        group = flux_crd["group"]
+        plural = flux_crd["plural"]
+        kind = flux_crd["kind"]
+        key = (group, plural)
+
+        missing_until = self._missing_until.get(key)
+        if missing_until is not None:
+            if time.monotonic() < missing_until:
+                return []
+            del self._missing_until[key]
+
+        version = self._resolved_versions.get(key, flux_crd["version"])
+        try:
+            return await self._async_list_flux_resource(
+                custom_api,
+                group=group,
+                version=version,
+                plural=plural,
+                kind=kind,
+                category=flux_crd["category"],
+            )
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+
+        # The version we tried is gone (or was never there).  Ask the cluster.
+        try:
+            served = await self._async_discover_versions(custom_api, group, plural)
+        except Exception:
+            # Not evidence that the kind is missing: try again on the next poll,
+            # starting from the version in const.py.
+            self._resolved_versions.pop(key, None)
+            if key not in self._discovery_warned:
+                self._discovery_warned.add(key)
+                _LOGGER.warning(
+                    "%s/%s returned 404 for %s and the cluster's API versions "
+                    "could not be looked up; skipping %s for now",
+                    group,
+                    version,
+                    plural,
+                    kind,
+                    exc_info=True,
+                )
+            return []
+
+        self._discovery_warned.discard(key)
+
+        if not served:
+            self._resolved_versions.pop(key, None)
+            self._missing_until[key] = time.monotonic() + MISSING_CRD_RECHECK_SECONDS
+            _LOGGER.debug("%s CRD is not available on this cluster, skipping", kind)
+            return []
+
+        if version in served:
+            # The kind exists at this version, so the 404 was about something
+            # else, such as a namespace that does not exist.
+            _LOGGER.debug(
+                "%s/%s serves %s but listing it returned 404, skipping",
+                group,
+                version,
+                plural,
+            )
+            return []
+
+        new_version = served[0]
+        self._resolved_versions[key] = new_version
+        _LOGGER.info(
+            "%s is served as %s/%s on this cluster (not %s), using that version",
+            kind,
+            group,
+            new_version,
+            version,
+        )
+        try:
+            return await self._async_list_flux_resource(
+                custom_api,
+                group=group,
+                version=new_version,
+                plural=plural,
+                kind=kind,
+                category=flux_crd["category"],
+            )
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+            _LOGGER.debug(
+                "%s/%s serves %s but listing it returned 404, skipping",
+                group,
+                new_version,
+                plural,
+            )
+            return []
+
+    async def _async_discover_versions(
+        self, custom_api: CustomObjectsApi, group: str, plural: str
+    ) -> list[str]:
+        """Return the versions of an API group that serve a resource.
+
+        The group's preferred version comes first.  An empty list means the
+        group or the resource is not installed.
+        """
+        if self._api_groups is None:
+            group_list = await ApisApi(self._api_client).get_api_versions()
+            api_groups: dict[str, list[str]] = {}
+            for api_group in group_list.groups or []:
+                versions = [v.version for v in api_group.versions or []]
+                preferred = (
+                    api_group.preferred_version.version
+                    if api_group.preferred_version
+                    else None
+                )
+                if preferred in versions:
+                    versions.remove(preferred)
+                    versions.insert(0, preferred)
+                api_groups[api_group.name] = versions
+            self._api_groups = api_groups
+
+        served: list[str] = []
+        for version in self._api_groups.get(group, []):
+            try:
+                resource_list = await custom_api.get_api_resources(group, version)
+            except ApiException as exc:
+                if exc.status == 404:
+                    continue
+                raise
+            if any(res.name == plural for res in resource_list.resources or []):
+                served.append(version)
+        return served
 
     async def _async_list_flux_resource(
         self,

@@ -85,11 +85,9 @@ _KIND_EXTRA_DIAGNOSTIC_SENSORS: dict[str, list[tuple[str, str, str]]] = {
         ("interval", "Interval", "mdi:timer-outline"),
     ],
     "ArtifactGenerator": [
-        ("interval", "Interval", "mdi:timer-outline"),
-        ("artifact_revision", "Artifact Revision", "mdi:tag-outline"),
+        ("artifact_count", "Generated Artifacts", "mdi:counter"),
     ],
     "ExternalArtifact": [
-        ("interval", "Interval", "mdi:timer-outline"),
         ("artifact_revision", "Artifact Revision", "mdi:tag-outline"),
     ],
     "ResourceSetInputProvider": [],
@@ -367,7 +365,8 @@ class FluxCDResourceSensor(CoordinatorEntity[FluxCDCoordinator], SensorEntity):
             if device_id:
                 result["source_device_id"] = device_id
 
-        # --- chart ref (HelmRelease spec.chartRef — direct HelmChart pointer) ---
+        # --- chart ref (HelmRelease spec.chartRef: OCIRepository, HelmChart
+        #     or ExternalArtifact) ---
         chart_ref_kind = extra.get("chart_ref_kind", "")
         chart_ref_name = extra.get("chart_ref_name", "")
         chart_ref_ns = extra.get("chart_ref_namespace") or resource.namespace

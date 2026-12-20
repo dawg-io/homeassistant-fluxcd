@@ -1,8 +1,12 @@
 # Kubernetes RBAC for FluxCD Home Assistant Integration
 #
-# This manifest grants read-only access to FluxCD custom resources.
-# Apply this to the namespace where the Home Assistant service account runs,
-# or use a ClusterRoleBinding for cluster-wide access.
+# This manifest grants read-only access to:
+#   - FluxCD custom resources in every namespace (ClusterRole + ClusterRoleBinding)
+#   - Deployments in the flux-system namespace only (Role + RoleBinding), which
+#     is what the controller entities (source-controller, ...) are read from
+#
+# Before applying, set the service account Home Assistant authenticates as in
+# BOTH bindings below (the ClusterRoleBinding and the RoleBinding).
 #
 # Usage:
 #   kubectl apply -f rbac.yaml
@@ -13,8 +17,7 @@ metadata:
   name: fluxcd-hass-reader
 rules:
   # Sources: GitRepository, HelmRepository, HelmChart, Bucket,
-  # OCIRepository, ArtifactGenerator, ExternalArtifact
-  # (source.toolkit.fluxcd.io)
+  # OCIRepository, ExternalArtifact (source.toolkit.fluxcd.io)
   - apiGroups:
       - source.toolkit.fluxcd.io
     resources:
@@ -23,8 +26,17 @@ rules:
       - helmcharts
       - buckets
       - ocirepositories
-      - artifactgenerators
       - externalartifacts
+    verbs:
+      - get
+      - list
+      - watch
+
+  # Sources: ArtifactGenerator (source.extensions.fluxcd.io, source-watcher)
+  - apiGroups:
+      - source.extensions.fluxcd.io
+    resources:
+      - artifactgenerators
     verbs:
       - get
       - list
@@ -73,6 +85,38 @@ roleRef:
   name: fluxcd-hass-reader
 subjects:
   # Replace with your service account details
+  - kind: ServiceAccount
+    name: home-assistant
+    namespace: default
+---
+# Controller monitoring: read the Flux controller Deployments.
+# Scoped to the flux-system namespace; delete this Role and its RoleBinding
+# if you do not want controller entities.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: fluxcd-hass-controllers-reader
+  namespace: flux-system
+rules:
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+    verbs:
+      - get
+      - list
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: fluxcd-hass-controllers-reader-binding
+  namespace: flux-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: fluxcd-hass-controllers-reader
+subjects:
+  # Replace with your service account details (same as above)
   - kind: ServiceAccount
     name: home-assistant
     namespace: default
