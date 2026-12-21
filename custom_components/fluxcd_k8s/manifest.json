@@ -9,6 +9,6 @@
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/dawg-io/homeassistant-fluxcd/issues",
   "loggers": ["kubernetes_asyncio"],
-  "requirements": ["kubernetes-asyncio==35.0.1"],
+  "requirements": ["kubernetes-asyncio==37.3.0"],
   "version": "0.3.0"
 }

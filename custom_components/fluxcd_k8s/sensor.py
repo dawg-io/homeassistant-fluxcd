@@ -5,14 +5,14 @@ from __future__ import annotations
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
-from homeassistant.components.sensor import SensorEntity
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, FLUX_RESOURCES, STATE_UNKNOWN
+from .const import DOMAIN, FLUX_RESOURCES, STATUS_OPTIONS
 from .coordinator import FluxCDCoordinator
 from .models import FluxResource, _get_condition_flag
 
@@ -38,6 +38,11 @@ _KIND_ICONS: dict[str, str] = {
     "ArtifactGenerator": "mdi:file-code-outline",
     "ExternalArtifact": "mdi:download-box-outline",
     "ResourceSetInputProvider": "mdi:database-import-outline",
+    "ImageRepository": "mdi:image-multiple-outline",
+    "ImagePolicy": "mdi:image-check-outline",
+    "ImageUpdateAutomation": "mdi:robot-outline",
+    "Receiver": "mdi:webhook",
+    "FluxReport": "mdi:clipboard-pulse-outline",
     "ControllerComponent": "mdi:cog-outline",
 }
 
@@ -91,6 +96,29 @@ _KIND_EXTRA_DIAGNOSTIC_SENSORS: dict[str, list[tuple[str, str, str]]] = {
         ("artifact_revision", "Artifact Revision", "mdi:tag-outline"),
     ],
     "ResourceSetInputProvider": [],
+    "ImageRepository": [
+        ("interval", "Interval", "mdi:timer-outline"),
+        ("tag_count", "Tag Count", "mdi:counter"),
+        ("last_scan_time", "Last Scan", "mdi:clock-outline"),
+    ],
+    "ImagePolicy": [
+        ("latest_tag", "Latest Tag", "mdi:tag-outline"),
+    ],
+    "ImageUpdateAutomation": [
+        ("interval", "Interval", "mdi:timer-outline"),
+        ("last_automation_run_time", "Last Run", "mdi:clock-outline"),
+        ("last_push_commit", "Last Push Commit", "mdi:source-commit"),
+        ("last_push_time", "Last Push Time", "mdi:clock-outline"),
+    ],
+    "Receiver": [
+        ("interval", "Interval", "mdi:timer-outline"),
+    ],
+    "FluxReport": [
+        ("distribution_version", "Flux Version", "mdi:tag-outline"),
+        ("operator_version", "Operator Version", "mdi:tag-outline"),
+        ("kubernetes_version", "Kubernetes Version", "mdi:kubernetes"),
+        ("failing_resources", "Failing Resources", "mdi:alert-circle-outline"),
+    ],
     "ControllerComponent": [
         ("desired_replicas", "Desired Replicas", "mdi:counter"),
         ("ready_replicas", "Ready Replicas", "mdi:counter"),
@@ -109,7 +137,7 @@ async def async_setup_entry(
     Creates one primary status sensor and several diagnostic sensors for
     each FluxCD resource discovered in the Kubernetes cluster.
     """
-    coordinator: FluxCDCoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator: FluxCDCoordinator = entry.runtime_data
 
     sensors: list[SensorEntity] = []
     if coordinator.data:
@@ -124,6 +152,8 @@ async def async_setup_entry(
 
     # Track which unique IDs have already been added as entities
     known_ids: set[str] = {s.unique_id for s in sensors if s.unique_id}
+    # Entities queued again after a removal, until Home Assistant registers them
+    pending: dict[str, Any] = {}
 
     # Register a listener to add new entities when resources are discovered
     entry.async_on_unload(
@@ -134,6 +164,7 @@ async def async_setup_entry(
                 entry,
                 async_add_entities,
                 known_ids,
+                pending,
             )
         )
     )
@@ -144,27 +175,104 @@ def _async_check_new_entities(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
     known_ids: set[str],
+    pending: dict[str, Any] | None = None,
 ) -> None:
-    """Check for new FluxCD resources and add entities for them."""
+    """Check for new FluxCD resources and add entities for them.
+
+    ``pending`` maps the unique ID of each entity queued again after a removal
+    to the registry's deleted record it answered, until Home Assistant has
+    registered the entity; a later check then neither queues it twice nor
+    misses a second removal (which leaves a new deleted record).
+    """
+    if pending is None:
+        pending = {}
+    # Devices removed since the last check (their resource left the cluster,
+    # or the user deleted them) took their entities with them: forget those
+    # unique IDs so the entities are created again if the resource returns.
+    removed = getattr(coordinator, "removed_keys", None)
+    if removed:
+        for kind, namespace, name in list(removed):
+            for uid in _entity_unique_ids(entry.entry_id, kind, namespace, name):
+                known_ids.discard(uid)
+                pending.pop(uid, None)
+        removed.clear()
+
     if not coordinator.data:
         return
 
+    entity_reg = er.async_get(coordinator.hass) if getattr(coordinator, "hass", None) else None
     new_sensors: list[SensorEntity] = []
     for resources in coordinator.data.values():
         for resource in resources:
-            unique_id = _build_unique_id(entry.entry_id, resource)
-            if unique_id not in known_ids:
-                known_ids.add(unique_id)
-                new_sensors.append(
-                    FluxCDResourceSensor(coordinator, entry, resource)
-                )
-                for diag in _create_diagnostic_sensors(coordinator, entry, resource):
-                    if diag.unique_id not in known_ids:
-                        known_ids.add(diag.unique_id)
-                        new_sensors.append(diag)
+            ids = _entity_unique_ids(
+                entry.entry_id, resource.kind, resource.namespace, resource.name
+            )
+            # Each entity on its own: one removed outside this integration's
+            # own paths (by the user, or with its device by another path) and
+            # still listed is created again, and only that one.
+            for uid in ids & known_ids:
+                record = _deleted_record(entity_reg, uid)
+                if uid in pending:
+                    if record is None:
+                        if _is_registered(entity_reg, uid):
+                            pending.pop(uid)  # registered: no longer waiting
+                        continue
+                    if record is pending[uid]:
+                        continue  # still waiting for Home Assistant to add it
+                if record is not None:
+                    known_ids.discard(uid)
+
+            missing = ids - known_ids
+            if not missing:
+                continue
+            candidates: list[SensorEntity] = []
+            status_id = _build_unique_id(entry.entry_id, resource)
+            if status_id in missing:
+                candidates.append(FluxCDResourceSensor(coordinator, entry, resource))
+            candidates.extend(
+                diag
+                for diag in _create_diagnostic_sensors(coordinator, entry, resource)
+                if diag.unique_id in missing
+            )
+            for entity in candidates:
+                uid = entity.unique_id
+                known_ids.add(uid)
+                record = _deleted_record(entity_reg, uid)
+                if record is not None:
+                    pending[uid] = record
+                else:
+                    pending.pop(uid, None)
+                new_sensors.append(entity)
 
     if new_sensors:
         async_add_entities(new_sensors)
+
+
+def _is_registered(entity_reg: Any, unique_id: str) -> bool:
+    """Return True if the entity registry holds this sensor."""
+    if entity_reg is None:
+        return False
+    return entity_reg.async_get_entity_id("sensor", DOMAIN, unique_id) is not None
+
+
+def _deleted_record(entity_reg: Any, unique_id: str) -> Any:
+    """Return the registry's deleted record if the entity was removed, else None.
+
+    Requires proof: the entity is gone from the registry AND listed among its
+    deleted entities (Home Assistant 2024.9 and later keep both), so an entity
+    that is still being added is never mistaken for a removed one.
+    """
+    if entity_reg is None or _is_registered(entity_reg, unique_id):
+        return None
+    deleted = getattr(entity_reg, "deleted_entities", None) or {}
+    return deleted.get(("sensor", DOMAIN, unique_id))
+
+
+def _entity_unique_ids(entry_id: str, kind: str, namespace: str, name: str) -> set[str]:
+    """Return the unique IDs of every entity created for one resource."""
+    base = _unique_id_key(entry_id, kind, namespace, name)
+    defs = list(_COMMON_DIAGNOSTIC_SENSORS) + _KIND_EXTRA_DIAGNOSTIC_SENSORS.get(kind, [])
+    return {base} | {f"{base}_{attr_key}" for attr_key, _name, _icon in defs}
 
 
 def _unique_id_key(entry_id: str, kind: str, namespace: str, name: str) -> str:
@@ -270,6 +378,12 @@ class FluxCDResourceSensor(CoordinatorEntity[FluxCDCoordinator], SensorEntity):
     """
 
     _attr_has_entity_name = True
+    # A fixed list of states: the stored values are the plain state strings
+    # (ready, not_ready, ...); the UI shows the translated words from
+    # strings.json (entity.sensor.status.state).
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = list(STATUS_OPTIONS)
+    _attr_translation_key = "status"
 
     def __init__(
         self,
@@ -383,11 +497,16 @@ class FluxCDResourceSensor(CoordinatorEntity[FluxCDCoordinator], SensorEntity):
         return result
 
     @property
-    def native_value(self) -> str:
-        """Return the ready status of the FluxCD resource."""
+    def native_value(self) -> str | None:
+        """Return the ready status of the FluxCD resource.
+
+        None (shown by Home Assistant as `unknown`) when the resource is not
+        in the latest data or its status is unknown: an enum sensor may only
+        report one of its options.
+        """
         resource = self._find_resource()
-        if resource is None:
-            return STATE_UNKNOWN
+        if resource is None or resource.ready_status not in STATUS_OPTIONS:
+            return None
         return resource.ready_status
 
     @property
@@ -410,6 +529,10 @@ class FluxCDResourceSensor(CoordinatorEntity[FluxCDCoordinator], SensorEntity):
             "suspended": resource.suspend,
             "reason": resource.reason,
             "message": resource.message,
+            # When the Ready condition (Available for controllers) last changed
+            "ready_changed_at": resource.reconcile_time,
+            # Deprecated alias of ready_changed_at (same value; it was never
+            # the time of the last reconcile); to be removed in a later release
             "reconcile_time": resource.reconcile_time,
         }
 

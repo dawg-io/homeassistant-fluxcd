@@ -756,6 +756,8 @@ class TestAsyncInit:
         client_configuration.proxy = None
         client_configuration.proxy_headers = None
         client_configuration.client_side_validation = True
+        client_configuration.verify_ssl = True
+        client_configuration.disable_strict_ssl_verification = False
 
         captured = {}
 
@@ -774,6 +776,8 @@ class TestAsyncInit:
             "/ca.crt",
             "/tls.crt",
             "/tls.key",
+            True,
+            False,
         )
         hass.async_add_executor_job.assert_any_await(
             flux_client._get_kubernetes_asyncio_version
@@ -784,3 +788,427 @@ class TestAsyncInit:
         assert captured["user_agent_during_build"] == "OpenAPI-Generator/35.0.1/python"
         assert client_configuration.cert_file == "/tls.crt"
         assert client_configuration.key_file == "/tls.key"
+
+
+class TestSslContext:
+    """The SSL context follows the kubeconfig's TLS settings like the library does."""
+
+    def test_verifies_by_default(self):
+        import ssl
+
+        context = FluxKubernetesClient._create_ssl_context(None, None, None)
+        assert context.check_hostname is True
+        assert context.verify_mode == ssl.CERT_REQUIRED
+
+    def test_insecure_skip_tls_verify(self):
+        """insecure-skip-tls-verify: true (verify_ssl False) turns checks off."""
+        import ssl
+
+        context = FluxKubernetesClient._create_ssl_context(
+            None, None, None, verify_ssl=False
+        )
+        assert context.check_hostname is False
+        assert context.verify_mode == ssl.CERT_NONE
+
+    def test_disable_strict_ssl_verification(self):
+        import ssl
+
+        strict = FluxKubernetesClient._create_ssl_context(None, None, None)
+        relaxed = FluxKubernetesClient._create_ssl_context(
+            None, None, None, disable_strict_ssl_verification=True
+        )
+        assert not relaxed.verify_flags & ssl.VERIFY_X509_STRICT
+        # Python 3.13+ sets the strict flag by default; on older Pythons both lack it
+        assert relaxed.verify_flags == strict.verify_flags & ~ssl.VERIFY_X509_STRICT
+
+
+class TestNewKindFetchers:
+    """The new kinds are listed with the right group, version and plural."""
+
+    async def _listed(self, method_name: str) -> list[tuple[str, str, str]]:
+        flux_client = FluxKubernetesClient(hass=MagicMock(), access_mode="kubeconfig")
+        flux_client._api_client = object()
+        calls: list[tuple[str, str, str]] = []
+
+        async def _list(custom_api, group, version, plural, kind, category):
+            calls.append((group, version, plural))
+            return []
+
+        with (
+            patch.object(_api_module, "CustomObjectsApi", return_value=MagicMock()),
+            patch.object(flux_client, "_async_list_flux_resource", side_effect=_list),
+            patch.object(flux_client, "async_get_flux_controllers", new_callable=AsyncMock, return_value=[]),
+        ):
+            await getattr(flux_client, method_name)()
+        return calls
+
+    @pytest.mark.asyncio
+    async def test_single_kind_fetchers(self):
+        expected = {
+            "async_fetch_imagerepositories": ("image.toolkit.fluxcd.io", "v1", "imagerepositories"),
+            "async_fetch_imagepolicies": ("image.toolkit.fluxcd.io", "v1", "imagepolicies"),
+            "async_fetch_imageupdateautomations": ("image.toolkit.fluxcd.io", "v1", "imageupdateautomations"),
+            "async_fetch_receivers": ("notification.toolkit.fluxcd.io", "v1", "receivers"),
+            "async_fetch_fluxreports": ("fluxcd.controlplane.io", "v1", "fluxreports"),
+        }
+        for method, call in expected.items():
+            assert await self._listed(method) == [call], method
+
+    @pytest.mark.asyncio
+    async def test_automation_group_has_exactly_four_kinds(self):
+        plurals = {c[2] for c in await self._listed("async_fetch_automation")}
+        assert plurals == {"imagerepositories", "imagepolicies", "imageupdateautomations", "receivers"}
+
+    @pytest.mark.asyncio
+    async def test_existing_groups_keep_their_members(self):
+        sources = {c[2] for c in await self._listed("async_fetch_sources")}
+        assert sources == {
+            "artifactgenerators", "buckets", "externalartifacts", "gitrepositories",
+            "helmcharts", "helmrepositories", "ocirepositories", "resourcesetinputproviders",
+        }
+        deployments = {c[2] for c in await self._listed("async_fetch_deployments")}
+        assert deployments == {"fluxinstances", "helmreleases", "kustomizations", "resourcesets"}
+
+    @pytest.mark.asyncio
+    async def test_poll_includes_every_new_kind(self):
+        plurals = {c[2] for c in await self._listed("async_get_all_flux_resources")}
+        assert {
+            "imagerepositories", "imagepolicies", "imageupdateautomations",
+            "receivers", "fluxreports",
+        } <= plurals
+        assert len(plurals) == 17
+
+    @pytest.mark.asyncio
+    async def test_flux_report_is_read_from_the_controller_namespace(self):
+        """FluxReport lives in the operator's namespace: it is listed there,
+        without the label selector, whatever namespace the entry watches."""
+        flux_client = FluxKubernetesClient(
+            hass=MagicMock(),
+            access_mode="kubeconfig",
+            namespace="apps",
+            label_selector="team=a",
+            controller_namespace="flux-ops",
+        )
+        flux_client._api_client = object()
+        custom_api = MagicMock()
+        custom_api.list_namespaced_custom_object = AsyncMock(return_value={"items": []})
+        with patch.object(_api_module, "CustomObjectsApi", return_value=custom_api):
+            await flux_client.async_fetch_fluxreports()
+        custom_api.list_namespaced_custom_object.assert_awaited_once_with(
+            group="fluxcd.controlplane.io",
+            version="v1",
+            namespace="flux-ops",
+            plural="fluxreports",
+        )
+
+    @pytest.mark.asyncio
+    async def test_flux_report_with_all_namespaces_watched(self):
+        """Watching every namespace still reads the report from the controller namespace."""
+        flux_client = FluxKubernetesClient(hass=MagicMock(), access_mode="kubeconfig")
+        flux_client._api_client = object()
+        custom_api = MagicMock()
+        custom_api.list_namespaced_custom_object = AsyncMock(return_value={"items": []})
+        custom_api.list_cluster_custom_object = AsyncMock(return_value={"items": []})
+        with patch.object(_api_module, "CustomObjectsApi", return_value=custom_api):
+            await flux_client.async_fetch_fluxreports()
+        custom_api.list_cluster_custom_object.assert_not_awaited()
+        assert custom_api.list_namespaced_custom_object.await_args.kwargs["namespace"] == "flux-system"
+
+    @pytest.mark.asyncio
+    async def test_other_kinds_keep_namespace_and_selector(self):
+        flux_client = FluxKubernetesClient(
+            hass=MagicMock(),
+            access_mode="kubeconfig",
+            namespace="apps",
+            label_selector="team=a",
+            controller_namespace="flux-ops",
+        )
+        flux_client._api_client = object()
+        custom_api = MagicMock()
+        custom_api.list_namespaced_custom_object = AsyncMock(return_value={"items": []})
+        with patch.object(_api_module, "CustomObjectsApi", return_value=custom_api):
+            await flux_client.async_fetch_kustomizations()
+        custom_api.list_namespaced_custom_object.assert_awaited_once_with(
+            group="kustomize.toolkit.fluxcd.io",
+            version="v1",
+            namespace="apps",
+            plural="kustomizations",
+            label_selector="team=a",
+        )
+
+    @pytest.mark.asyncio
+    async def test_missing_image_crds_are_skipped(self):
+        """A cluster without the image controllers: 404, discovery says absent, empty result."""
+        flux_client = FluxKubernetesClient(hass=MagicMock(), access_mode="kubeconfig")
+        flux_client._api_client = object()
+        apis_api, custom_api = _no_flux_cluster()
+        with (
+            patch.object(_api_module, "CustomObjectsApi", return_value=custom_api),
+            patch.object(_api_module, "ApisApi", return_value=apis_api),
+            patch.object(flux_client, "_async_list_flux_resource", side_effect=ApiException(status=404)),
+        ):
+            assert await flux_client.async_fetch_imagepolicies() == []
+        assert ("image.toolkit.fluxcd.io", "imagepolicies") in flux_client._missing_until
+
+
+class TestControllerNamespace:
+    """Controller Deployments come from the configured controller namespace."""
+
+    @staticmethod
+    def _apps_api(items=None, exc=None):
+        apps = MagicMock()
+        if exc is not None:
+            apps.list_namespaced_deployment = AsyncMock(side_effect=exc)
+        else:
+            response = MagicMock()
+            response.items = items or []
+            apps.list_namespaced_deployment = AsyncMock(return_value=response)
+        return apps
+
+    @pytest.mark.asyncio
+    async def test_default_is_flux_system(self):
+        flux_client = FluxKubernetesClient(hass=MagicMock(), access_mode="kubeconfig")
+        flux_client._api_client = MagicMock()
+        apps = self._apps_api()
+        with patch.object(_api_module.client, "AppsV1Api", create=True, return_value=apps):
+            await flux_client.async_get_flux_controllers()
+        apps.list_namespaced_deployment.assert_awaited_once_with(namespace="flux-system")
+
+    @pytest.mark.asyncio
+    async def test_configured_namespace_is_used(self):
+        flux_client = FluxKubernetesClient(
+            hass=MagicMock(), access_mode="kubeconfig", controller_namespace="flux-ops"
+        )
+        flux_client._api_client = MagicMock()
+        apps = self._apps_api()
+        with patch.object(_api_module.client, "AppsV1Api", create=True, return_value=apps):
+            await flux_client.async_get_flux_controllers()
+        apps.list_namespaced_deployment.assert_awaited_once_with(namespace="flux-ops")
+
+    def test_blank_controller_namespace_falls_back(self):
+        flux_client = FluxKubernetesClient(
+            hass=MagicMock(), access_mode="kubeconfig", controller_namespace=""
+        )
+        assert flux_client._controller_namespace == "flux-system"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("exc", "expected"),
+        [(None, True), (ApiException(status=400), False), (ApiException(status=403), True),
+         (ApiException(status=404), True), (ApiException(status=401), True)],
+    )
+    async def test_label_selector_check(self, exc, expected):
+        flux_client = FluxKubernetesClient(
+            hass=MagicMock(), access_mode="kubeconfig", controller_namespace="flux-ops"
+        )
+        flux_client._api_client = MagicMock()
+        apps = self._apps_api(exc=exc)
+        with patch.object(_api_module.client, "AppsV1Api", create=True, return_value=apps):
+            assert await flux_client.async_check_label_selector("app in (a") is expected
+        apps.list_namespaced_deployment.assert_awaited_once_with(
+            namespace="flux-ops", label_selector="app in (a", limit=1
+        )
+
+    @pytest.mark.asyncio
+    async def test_label_selector_check_raises_server_errors(self):
+        flux_client = FluxKubernetesClient(hass=MagicMock(), access_mode="kubeconfig")
+        flux_client._api_client = MagicMock()
+        apps = self._apps_api(exc=ApiException(status=500))
+        with (
+            patch.object(_api_module.client, "AppsV1Api", create=True, return_value=apps),
+            pytest.raises(ApiException),
+        ):
+            await flux_client.async_check_label_selector("app=a")
+
+
+def _kustomization(name):
+    return {
+        "metadata": {"name": name, "namespace": "apps"},
+        "spec": {},
+        "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+    }
+
+
+class TestCompleteKinds:
+    """A kind counts as read completely only when nothing went wrong."""
+
+    async def _poll(self, list_result=None, list_exc=None, controllers=None, discovery=None):
+        flux_client = FluxKubernetesClient(hass=MagicMock(), access_mode="kubeconfig")
+        flux_client._api_client = MagicMock()
+        if discovery is not None:
+            apis_api, custom_api = discovery
+        else:
+            apis_api, custom_api = _no_flux_cluster()
+
+        async def _list(**kwargs):
+            if kwargs["plural"] != "kustomizations":
+                return {"items": []}
+            if list_exc is not None:
+                raise list_exc
+            return list_result
+
+        custom_api.list_cluster_custom_object = AsyncMock(side_effect=_list)
+        with (
+            patch.object(_api_module, "CustomObjectsApi", return_value=custom_api),
+            patch.object(_api_module, "ApisApi", return_value=apis_api),
+            patch.object(
+                flux_client, "async_get_flux_controllers", new_callable=AsyncMock,
+                return_value=controllers or [],
+            ),
+        ):
+            await flux_client.async_get_all_flux_resources()
+        return flux_client.complete_kinds
+
+    @pytest.mark.asyncio
+    async def test_successful_list_is_complete(self):
+        kinds = await self._poll({"items": [_kustomization("web")]})
+        assert "Kustomization" in kinds
+        assert "GitRepository" in kinds  # listed fine, empty
+
+    @pytest.mark.asyncio
+    async def test_continue_token_is_incomplete(self):
+        kinds = await self._poll({"items": [_kustomization("web")], "metadata": {"continue": "abc"}})
+        assert "Kustomization" not in kinds
+
+    @pytest.mark.asyncio
+    async def test_parse_failure_is_incomplete(self):
+        def _parse(item, kind, category):
+            raise ValueError("bad")
+
+        with patch.object(_api_module, "parse_flux_resource", side_effect=_parse):
+            kinds = await self._poll({"items": [_kustomization("web")]})
+        assert "Kustomization" not in kinds
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [401, 403, 500])
+    async def test_api_error_is_incomplete(self, status):
+        kinds = await self._poll(list_exc=ApiException(status=status))
+        assert "Kustomization" not in kinds
+
+    @pytest.mark.asyncio
+    async def test_not_installed_is_incomplete(self):
+        """404 and discovery says the kind is not served: no proof anything was deleted."""
+        kinds = await self._poll(list_exc=ApiException(status=404))
+        assert "Kustomization" not in kinds
+
+    @pytest.mark.asyncio
+    async def test_discovery_failure_is_incomplete(self):
+        apis_api, custom_api = _no_flux_cluster()
+        apis_api.get_api_versions = AsyncMock(side_effect=ApiException(status=403))
+        kinds = await self._poll(list_exc=ApiException(status=404), discovery=(apis_api, custom_api))
+        assert "Kustomization" not in kinds
+
+    @pytest.mark.asyncio
+    async def test_each_poll_starts_fresh(self):
+        flux_client = FluxKubernetesClient(hass=MagicMock(), access_mode="kubeconfig")
+        flux_client._api_client = MagicMock()
+        apis_api, custom_api = _no_flux_cluster()
+        results = iter([{"items": []}, ApiException(status=403)])
+
+        async def _list(**kwargs):
+            if kwargs["plural"] != "kustomizations":
+                return {"items": []}
+            result = next(results)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        custom_api.list_cluster_custom_object = AsyncMock(side_effect=_list)
+        with (
+            patch.object(_api_module, "CustomObjectsApi", return_value=custom_api),
+            patch.object(_api_module, "ApisApi", return_value=apis_api),
+            patch.object(flux_client, "async_get_flux_controllers", new_callable=AsyncMock, return_value=[]),
+        ):
+            await flux_client.async_get_all_flux_resources()
+            assert "Kustomization" in flux_client.complete_kinds
+            await flux_client.async_get_all_flux_resources()
+            assert "Kustomization" not in flux_client.complete_kinds
+
+
+class TestControllersComplete:
+    @staticmethod
+    def _deployment(name):
+        dep = MagicMock()
+        dep.metadata.name = name
+        return dep
+
+    async def _run(self, items, cont=None, parse_exc=None, list_exc=None):
+        flux_client = FluxKubernetesClient(hass=MagicMock(), access_mode="kubeconfig")
+        flux_client._api_client = MagicMock()
+        flux_client._api_client.sanitize_for_serialization = MagicMock(side_effect=lambda d: {})
+        apps = MagicMock()
+        if list_exc is not None:
+            apps.list_namespaced_deployment = AsyncMock(side_effect=list_exc)
+        else:
+            response = MagicMock()
+            response.items = items
+            response.metadata._continue = cont
+            apps.list_namespaced_deployment = AsyncMock(return_value=response)
+        parse = MagicMock(side_effect=parse_exc) if parse_exc else MagicMock(return_value=MagicMock())
+        with (
+            patch.object(_api_module.client, "AppsV1Api", create=True, return_value=apps),
+            patch.object(_api_module, "parse_controller_deployment", parse),
+        ):
+            flux_client._poll_complete = set()
+            await flux_client.async_get_flux_controllers()
+        return flux_client._poll_complete
+
+    @pytest.mark.asyncio
+    async def test_success(self):
+        assert "ControllerComponent" in await self._run([self._deployment("source-controller")])
+
+    @pytest.mark.asyncio
+    async def test_parse_failure(self):
+        assert "ControllerComponent" not in await self._run(
+            [self._deployment("source-controller")], parse_exc=ValueError("bad")
+        )
+
+    @pytest.mark.asyncio
+    async def test_unrelated_deployments_are_not_parsed(self):
+        """Only controller Deployments count; others are skipped, not failures."""
+        assert "ControllerComponent" in await self._run(
+            [self._deployment("my-app")], parse_exc=ValueError("not called")
+        )
+
+    @pytest.mark.asyncio
+    async def test_list_error(self):
+        assert "ControllerComponent" not in await self._run([], list_exc=ApiException(status=403))
+
+    @pytest.mark.asyncio
+    async def test_continue_token(self):
+        assert "ControllerComponent" not in await self._run([], cont="abc")
+
+
+class TestRbacManifest:
+    """rbac.yaml grants list on every kind the integration polls."""
+
+    @staticmethod
+    def _rules() -> list[tuple[list[str], list[str], list[str]]]:
+        """Parse the ClusterRole into (apiGroups, resources, verbs) rules (no YAML lib)."""
+        text = (Path(__file__).parent.parent / "rbac.yaml").read_text()
+        cluster_role = text.split("kind: ClusterRole\n", 1)[1].split("\n---", 1)[0]
+        rules: list[tuple[list[str], list[str], list[str]]] = []
+        section = None
+        for raw_line in cluster_role.splitlines():
+            line = raw_line.strip()
+            if line.startswith("- apiGroups:"):
+                rules.append(([], [], []))
+                section = 0
+            elif line == "resources:":
+                section = 1
+            elif line == "verbs:":
+                section = 2
+            elif line.startswith("- ") and rules and section is not None:
+                rules[-1][section].append(line[2:].strip())
+        return rules
+
+    def test_every_polled_kind_can_be_listed(self):
+        from fluxcd_k8s.const import FLUX_RESOURCES
+
+        rules = self._rules()
+        assert rules
+        for crd in FLUX_RESOURCES:
+            assert any(
+                crd["group"] in groups and crd["plural"] in resources and "list" in verbs
+                for groups, resources, verbs in rules
+            ), crd["kind"]

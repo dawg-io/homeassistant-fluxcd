@@ -11,6 +11,7 @@ CONF_KUBECONFIG_PATH = "kubeconfig_path"
 CONF_NAMESPACE = "namespace"
 CONF_SCAN_INTERVAL = "scan_interval"
 CONF_LABEL_SELECTOR = "label_selector"
+CONF_CONTROLLER_NAMESPACE = "controller_namespace"
 
 # Access modes
 ACCESS_MODE_IN_CLUSTER = "in_cluster"
@@ -20,11 +21,15 @@ ACCESS_MODE_KUBECONFIG = "kubeconfig"
 DEFAULT_NAME = "FluxCD"
 DEFAULT_SCAN_INTERVAL = 60  # seconds
 DEFAULT_NAMESPACE = ""  # empty means all namespaces
+DEFAULT_LABEL_SELECTOR = ""
+# Where the Flux controllers (and the Flux Operator with its FluxReport) run
+DEFAULT_CONTROLLER_NAMESPACE = "flux-system"
 
 # Categories
 CATEGORY_SOURCES = "Sources"
 CATEGORY_DEPLOYMENTS = "Deployments"
 CATEGORY_CONTROLLERS = "Controllers"
+CATEGORY_AUTOMATION = "Automation"
 
 # ---------------------------------------------------------------------------
 # FluxCD CRD definitions
@@ -147,6 +152,62 @@ FLUX_RESOURCESET = {
     "resource_type": "Resource Sets",
 }
 
+# Automation: image update automation (image.toolkit.fluxcd.io) and
+# incoming webhooks (notification.toolkit.fluxcd.io)
+FLUX_IMAGEREPOSITORY = {
+    "group": "image.toolkit.fluxcd.io",
+    "version": "v1",
+    "plural": "imagerepositories",
+    "kind": "ImageRepository",
+    "category": CATEGORY_AUTOMATION,
+    "resource_type": "Image Repositories",
+}
+
+FLUX_IMAGEPOLICY = {
+    "group": "image.toolkit.fluxcd.io",
+    "version": "v1",
+    "plural": "imagepolicies",
+    "kind": "ImagePolicy",
+    "category": CATEGORY_AUTOMATION,
+    "resource_type": "Image Policies",
+}
+
+FLUX_IMAGEUPDATEAUTOMATION = {
+    "group": "image.toolkit.fluxcd.io",
+    "version": "v1",
+    "plural": "imageupdateautomations",
+    "kind": "ImageUpdateAutomation",
+    "category": CATEGORY_AUTOMATION,
+    "resource_type": "Image Update Automations",
+}
+
+FLUX_RECEIVER = {
+    "group": "notification.toolkit.fluxcd.io",
+    "version": "v1",
+    "plural": "receivers",
+    "kind": "Receiver",
+    "category": CATEGORY_AUTOMATION,
+    "resource_type": "Receivers",
+}
+
+# Reports: the Flux Operator keeps one cluster-wide FluxReport (named "flux")
+# in its own namespace.  It reports on Flux itself, so it sits with the
+# controllers, and it is always read from the controller namespace (see
+# CONTROLLER_NAMESPACE_KINDS).
+FLUX_FLUXREPORT = {
+    "group": "fluxcd.controlplane.io",
+    "version": "v1",
+    "plural": "fluxreports",
+    "kind": "FluxReport",
+    "category": CATEGORY_CONTROLLERS,
+    "resource_type": "Flux Reports",
+}
+
+# Kinds read from the controller namespace, whatever namespace and label
+# selector the entry watches: the operator creates the FluxReport itself,
+# without user labels.
+CONTROLLER_NAMESPACE_KINDS = frozenset({"FluxReport"})
+
 # Grouped lists
 FLUX_SOURCES = [
     FLUX_ARTIFACTGENERATOR,
@@ -166,8 +227,19 @@ FLUX_DEPLOYMENTS = [
     FLUX_RESOURCESET,
 ]
 
+FLUX_AUTOMATION = [
+    FLUX_IMAGEPOLICY,
+    FLUX_IMAGEREPOSITORY,
+    FLUX_IMAGEUPDATEAUTOMATION,
+    FLUX_RECEIVER,
+]
+
+FLUX_REPORTS = [
+    FLUX_FLUXREPORT,
+]
+
 # All resources
-FLUX_RESOURCES = FLUX_SOURCES + FLUX_DEPLOYMENTS
+FLUX_RESOURCES = FLUX_SOURCES + FLUX_DEPLOYMENTS + FLUX_AUTOMATION + FLUX_REPORTS
 
 # Sensor states
 STATE_READY = "ready"
@@ -177,12 +249,25 @@ STATE_SUSPENDED = "suspended"
 STATE_UNKNOWN = "unknown"
 STATE_DEGRADED = "degraded"
 
+# Every state the Status sensor can have (enum sensor options).  "unknown" is
+# not listed: the sensor reports no value then, which Home Assistant shows as
+# its own `unknown` state.
+STATUS_OPTIONS = [
+    STATE_READY,
+    STATE_NOT_READY,
+    STATE_PROGRESSING,
+    STATE_SUSPENDED,
+    STATE_DEGRADED,
+]
+
 # ---------------------------------------------------------------------------
 # FluxCD controller component definitions
-# These are Kubernetes Deployments running in the flux-system namespace.
+# These are Kubernetes Deployments in the controller namespace
+# (CONF_CONTROLLER_NAMESPACE, flux-system by default).
 # ---------------------------------------------------------------------------
 
-FLUX_CONTROLLER_NAMESPACE = "flux-system"
+# Kept for code that imported it; the namespace in use comes from the settings.
+FLUX_CONTROLLER_NAMESPACE = DEFAULT_CONTROLLER_NAMESPACE
 
 FLUX_CONTROLLER_NAMES = [
     "source-controller",
@@ -192,11 +277,18 @@ FLUX_CONTROLLER_NAMES = [
     "image-reflector-controller",
     "image-automation-controller",
     "source-watcher",
+    # Flux Operator (optional); installed in the controller namespace
+    "flux-operator",
 ]
 
 # Flux Operator kinds have no spec.interval; the interval is set with this
 # annotation on the object.
 ANNOTATION_RECONCILE_EVERY = "fluxcd.controlplane.io/reconcileEvery"
+
+# Setting this Flux Operator annotation to "disabled" stops reconciliation
+# (for a FluxReport: the report stops being updated).
+ANNOTATION_RECONCILE = "fluxcd.controlplane.io/reconcile"
+RECONCILE_DISABLED = "disabled"
 
 # How long a resource kind confirmed as not installed is skipped before the
 # cluster is asked about it again.

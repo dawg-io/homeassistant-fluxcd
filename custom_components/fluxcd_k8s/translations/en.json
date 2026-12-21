@@ -9,24 +9,72 @@
           "kubeconfig_path": "Kubeconfig Path",
           "namespace": "Namespace",
           "scan_interval": "Scan Interval (seconds)",
-          "label_selector": "Label Selector"
+          "label_selector": "Label Selector",
+          "controller_namespace": "Controller Namespace"
         },
         "data_description": {
           "access_mode": "Select 'In-Cluster' if Home Assistant runs inside Kubernetes, or 'Kubeconfig File' for external access",
           "kubeconfig_path": "Path to the kubeconfig file — /config/kubeconfig is recommended (a directory also works). '~' only resolves reliably on Core installs. Leave empty to auto-detect. Only used with Kubeconfig mode",
           "namespace": "Kubernetes namespace to monitor (leave empty for all namespaces)",
           "scan_interval": "How often to poll FluxCD resources (in seconds, minimum 10)",
-          "label_selector": "Optional Kubernetes label selector to filter resources (e.g. 'app=myapp')"
+          "label_selector": "Optional Kubernetes label selector to filter resources (e.g. 'app=myapp')",
+          "controller_namespace": "Namespace where the Flux controllers and the Flux Operator run (flux-system unless you installed Flux elsewhere)"
         }
       }
     },
     "error": {
       "cannot_connect": "Failed to connect to the Kubernetes cluster. Please check your configuration.",
       "invalid_kubeconfig_path": "{detail}",
-      "unknown": "An unexpected error occurred. Please check the logs for more details."
+      "unknown": "An unexpected error occurred. Please check the logs for more details.",
+      "invalid_controller_namespace": "The controller namespace must be a valid Kubernetes namespace name (it cannot be empty).",
+      "invalid_namespace": "The namespace is not a valid Kubernetes namespace name."
     },
     "abort": {
       "already_configured": "This cluster and namespace combination is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "FluxCD settings",
+        "description": "Change what this entry watches. Saving reloads the integration.",
+        "data": {
+          "scan_interval": "Scan Interval (seconds)",
+          "namespace": "Namespace",
+          "label_selector": "Label Selector",
+          "controller_namespace": "Controller Namespace"
+        },
+        "data_description": {
+          "scan_interval": "How often to poll FluxCD resources (in seconds, 10 to 3600)",
+          "namespace": "Kubernetes namespace to monitor (leave empty for all namespaces). Devices of resources outside a narrower namespace are removed",
+          "label_selector": "Optional Kubernetes label selector to filter resources (e.g. 'app=myapp')",
+          "controller_namespace": "Namespace where the Flux controllers and the Flux Operator run (flux-system unless you installed Flux elsewhere)"
+        }
+      }
+    },
+    "error": {
+      "invalid_namespace": "The namespace is not a valid Kubernetes namespace name.",
+      "invalid_controller_namespace": "The controller namespace must be a valid Kubernetes namespace name (it cannot be empty).",
+      "invalid_label_selector": "The cluster rejected the label selector. Check its syntax (e.g. 'app=myapp' or 'tier in (web,api)').",
+      "cannot_connect": "Failed to connect to the Kubernetes cluster to check the label selector.",
+      "already_configured": "Another FluxCD entry already watches this cluster, namespace and label selector."
+    },
+    "abort": {
+      "entry_removed": "This FluxCD entry was removed while the form was open."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "status": {
+        "name": "Status",
+        "state": {
+          "ready": "Ready",
+          "not_ready": "Not ready",
+          "progressing": "Progressing",
+          "suspended": "Suspended",
+          "degraded": "Degraded"
+        }
+      }
     }
   }
 }

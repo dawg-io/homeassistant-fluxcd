@@ -470,3 +470,426 @@ class TestDiagnosticSensorDefinitions:
         sensors = sensor_mod._create_diagnostic_sensors(coordinator, _FakeEntry(), resource)
         by_key = {s._attr_key: s for s in sensors}
         assert by_key["artifact_count"].native_value == 1
+
+
+# ---------------------------------------------------------------------------
+# Automation kinds and FluxReport
+# ---------------------------------------------------------------------------
+
+class TestNewKindDiagnosticSensors:
+    def test_image_repository(self):
+        assert _diagnostic_keys("ImageRepository") == [
+            "ready_condition",
+            "observed_generation",
+            "interval",
+            "tag_count",
+            "last_scan_time",
+        ]
+
+    def test_image_policy(self):
+        assert _diagnostic_keys("ImagePolicy") == [
+            "ready_condition",
+            "observed_generation",
+            "latest_tag",
+        ]
+
+    def test_image_update_automation(self):
+        assert _diagnostic_keys("ImageUpdateAutomation") == [
+            "ready_condition",
+            "observed_generation",
+            "interval",
+            "last_automation_run_time",
+            "last_push_commit",
+            "last_push_time",
+        ]
+
+    def test_receiver(self):
+        assert _diagnostic_keys("Receiver") == [
+            "ready_condition",
+            "observed_generation",
+            "interval",
+        ]
+
+    def test_flux_report(self):
+        assert _diagnostic_keys("FluxReport") == [
+            "ready_condition",
+            "observed_generation",
+            "distribution_version",
+            "operator_version",
+            "kubernetes_version",
+            "failing_resources",
+        ]
+
+    def test_values_come_from_the_parsed_resource(self):
+        import fluxcd_k8s.sensor as sensor_mod
+
+        raw = {
+            "metadata": {"name": "podinfo", "namespace": "flux-system"},
+            "spec": {"image": "nginx", "interval": "5m"},
+            "status": {"lastScanResult": {"tagCount": 7, "scanTime": "2026-12-20T10:00:00Z"}},
+        }
+        resource = parse_flux_resource(raw, "ImageRepository", "Automation")
+        coordinator = _FakeCoordinator()
+        coordinator.data = {"ImageRepository": [resource]}
+        sensors = sensor_mod._create_diagnostic_sensors(coordinator, _FakeEntry(), resource)
+        by_key = {s._attr_key: s.native_value for s in sensors}
+        assert by_key["tag_count"] == 7
+        assert by_key["interval"] == "5m"
+        assert by_key["last_scan_time"] == "2026-12-20T10:00:00Z"
+
+    def test_device_names(self):
+        for kind, label in (
+            ("ImageRepository", "Image Repositories"),
+            ("ImagePolicy", "Image Policies"),
+            ("ImageUpdateAutomation", "Image Update Automations"),
+            ("Receiver", "Receivers"),
+            ("FluxReport", "Flux Reports"),
+        ):
+            info = _build_device_info(ENTRY_ID, _make_resource(kind, "x", "flux-system"))
+            assert info["name"] == f"flux-system/x ({label})"
+            assert info["model"] == label
+
+    def test_new_kinds_have_icons(self):
+        import fluxcd_k8s.sensor as sensor_mod
+
+        for kind in ("ImageRepository", "ImagePolicy", "ImageUpdateAutomation", "Receiver", "FluxReport"):
+            assert kind in sensor_mod._KIND_ICONS
+
+
+def _resolve_with(resource, entity_map):
+    """Run _resolve_relationships with a fake entity registry."""
+    import fluxcd_k8s.sensor as sensor_mod
+
+    sensor = _make_sensor(resource)
+    orig_er, orig_dr = sensor_mod.er, sensor_mod.dr
+    try:
+        sensor_mod.er = type("er", (), {
+            "async_get": staticmethod(lambda hass: _FakeEntityReg(entity_map))
+        })()
+        sensor_mod.dr = type("dr", (), {
+            "async_get": staticmethod(lambda hass: _FakeDeviceReg({}))
+        })()
+        return sensor._resolve_relationships(resource)
+    finally:
+        sensor_mod.er, sensor_mod.dr = orig_er, orig_dr
+
+
+class TestNewKindRelationships:
+    def _policy(self, repo_ref):
+        raw = {
+            "metadata": {"name": "podinfo", "namespace": "apps"},
+            "spec": {"imageRepositoryRef": repo_ref},
+            "status": {},
+        }
+        return parse_flux_resource(raw, "ImagePolicy", "Automation")
+
+    def _automation(self, source_ref):
+        raw = {
+            "metadata": {"name": "apps", "namespace": "flux-system"},
+            "spec": {"sourceRef": source_ref},
+            "status": {},
+        }
+        return parse_flux_resource(raw, "ImageUpdateAutomation", "Automation")
+
+    def test_image_policy_links_repository_in_its_own_namespace(self):
+        uid = f"{DOMAIN}_{ENTRY_ID}_ImageRepository_apps_podinfo"
+        result = _resolve_with(self._policy({"name": "podinfo"}), {uid: "sensor.repo"})
+        assert result["source_entity_id"] == "sensor.repo"
+
+    def test_image_policy_links_repository_in_another_namespace(self):
+        uid = f"{DOMAIN}_{ENTRY_ID}_ImageRepository_images_podinfo"
+        result = _resolve_with(
+            self._policy({"name": "podinfo", "namespace": "images"}), {uid: "sensor.repo"}
+        )
+        assert result["source_entity_id"] == "sensor.repo"
+
+    def test_image_policy_untracked_repository_leaves_ids_out(self):
+        result = _resolve_with(self._policy({"name": "podinfo"}), {})
+        assert result == {}
+
+    def test_automation_links_git_repository(self):
+        uid = f"{DOMAIN}_{ENTRY_ID}_GitRepository_flux-system_fleet"
+        result = _resolve_with(self._automation({"name": "fleet"}), {uid: "sensor.fleet"})
+        assert result["source_entity_id"] == "sensor.fleet"
+
+    def test_automation_links_git_repository_in_another_namespace(self):
+        uid = f"{DOMAIN}_{ENTRY_ID}_GitRepository_git_fleet"
+        result = _resolve_with(
+            self._automation({"kind": "GitRepository", "name": "fleet", "namespace": "git"}),
+            {uid: "sensor.fleet"},
+        )
+        assert result["source_entity_id"] == "sensor.fleet"
+
+    def test_automation_untracked_source_leaves_ids_out(self):
+        assert _resolve_with(self._automation({"name": "fleet"}), {}) == {}
+
+
+class TestFluxReportStatusAttributes:
+    def test_disabled_report_shows_suspended(self):
+        raw = {
+            "metadata": {
+                "name": "flux",
+                "namespace": "flux-system",
+                "annotations": {"fluxcd.controlplane.io/reconcile": "disabled"},
+            },
+            "spec": {},
+            "status": {},
+        }
+        resource = parse_flux_resource(raw, "FluxReport", "Controllers")
+        sensor = _make_sensor(resource)
+        sensor.hass = None
+        attrs = sensor.extra_state_attributes
+        assert sensor.native_value == "suspended"
+        assert attrs["suspended"] is True
+        assert attrs["category"] == "controllers"
+
+
+class TestSetupEntryUsesRuntimeData:
+    """The sensor platform reads the coordinator from entry.runtime_data."""
+
+    def test_entities_come_from_runtime_data(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+
+        from fluxcd_k8s import sensor
+
+        resource = _make_resource("GitRepository", "flux-system", "flux-system")
+        coordinator = SimpleNamespace(
+            data={"GitRepository": [resource]},
+            async_add_listener=MagicMock(return_value=lambda: None),
+        )
+        entry = SimpleNamespace(
+            entry_id="e1", runtime_data=coordinator, async_on_unload=MagicMock()
+        )
+        hass = SimpleNamespace(data={})  # nothing in hass.data
+        added = []
+        # The SensorEntity stub has no unique_id property; HA's returns _attr_unique_id
+        uid = property(lambda self: self._attr_unique_id)
+        with (
+            patch.object(sensor.FluxCDResourceSensor, "unique_id", uid, create=True),
+            patch.object(sensor.FluxCDDiagnosticSensor, "unique_id", uid, create=True),
+        ):
+            asyncio.run(sensor.async_setup_entry(hass, entry, added.extend))
+        unique_ids = {e._attr_unique_id for e in added}
+        assert _build_unique_id("e1", resource) in unique_ids
+        entry.async_on_unload.assert_called_once()
+
+
+class TestRemovedResourcesAreForgotten:
+    """After a device is removed, its entities are created again if the resource returns."""
+
+    def test_removed_keys_clear_known_ids(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+
+        from fluxcd_k8s import sensor
+
+        resource = _make_resource("Kustomization", "web", "apps")
+        entry = SimpleNamespace(entry_id="e1")
+        coordinator = SimpleNamespace(data={"Kustomization": [resource]}, removed_keys=set())
+        known: set[str] = set()
+        added: list = []
+        uid = property(lambda self: self._attr_unique_id)
+        with (
+            patch.object(sensor.FluxCDResourceSensor, "unique_id", uid, create=True),
+            patch.object(sensor.FluxCDDiagnosticSensor, "unique_id", uid, create=True),
+        ):
+            sensor._async_check_new_entities(coordinator, entry, added.extend, known)
+            first = {e._attr_unique_id for e in added}
+            assert first == sensor._entity_unique_ids("e1", "Kustomization", "apps", "web")
+
+            # Polled again: nothing new
+            added.clear()
+            sensor._async_check_new_entities(coordinator, entry, added.extend, known)
+            assert added == []
+
+            # Device removed, resource back on the next poll: all entities again
+            coordinator.removed_keys.add(("Kustomization", "apps", "web"))
+            sensor._async_check_new_entities(coordinator, entry, added.extend, known)
+            assert {e._attr_unique_id for e in added} == first
+            assert coordinator.removed_keys == set()
+
+
+class TestReAddAfterRegistryRemoval:
+    """Entities removed outside this integration's own paths come back too."""
+
+    class _Registry:
+        def __init__(self, registered=(), deleted=()):
+            self.registered = set(registered)
+            self.deleted_entities = {("sensor", DOMAIN, uid): object() for uid in deleted}
+
+        def async_get_entity_id(self, platform, domain, unique_id):
+            return f"sensor.{unique_id}" if unique_id in self.registered else None
+
+    def _run(self, registry, checks=1, pending=None, between=None):
+        """Run the check ``checks`` times; return the IDs and what each run added."""
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from fluxcd_k8s import sensor
+
+        resource = _make_resource("Kustomization", "web", "apps")
+        entry = SimpleNamespace(entry_id="e1")
+        coordinator = SimpleNamespace(
+            data={"Kustomization": [resource]}, removed_keys=set(), hass=object()
+        )
+        ids = sensor._entity_unique_ids("e1", "Kustomization", "apps", "web")
+        known = set(ids)
+        pending = {} if pending is None else pending
+        runs: list[set[str]] = []
+        uid = property(lambda self: self._attr_unique_id)
+        with (
+            patch.object(sensor.FluxCDResourceSensor, "unique_id", uid, create=True),
+            patch.object(sensor.FluxCDDiagnosticSensor, "unique_id", uid, create=True),
+            patch.object(sensor.er, "async_get", return_value=registry),
+        ):
+            for n in range(checks):
+                added: list = []
+                sensor._async_check_new_entities(
+                    coordinator, entry, added.extend, known, pending
+                )
+                runs.append({e._attr_unique_id for e in added})
+                if between:
+                    between(n, registry)
+        if checks == 1:
+            return ids, runs[0]
+        return ids, runs
+
+    def test_deleted_entities_are_created_again(self):
+        from fluxcd_k8s import sensor
+
+        ids = sensor._entity_unique_ids("e1", "Kustomization", "apps", "web")
+        _, added = self._run(self._Registry(deleted=ids))
+        assert added == ids
+
+    def test_registered_entity_is_left_alone(self):
+        status = _build_unique_id("e1", _make_resource("Kustomization", "web", "apps"))
+        _, added = self._run(self._Registry(registered=[status], deleted=[status]))
+        assert added == set()
+
+    def test_entity_still_being_added_is_not_duplicated(self):
+        """Not in the registry yet, and not deleted either: no second copy."""
+        _, added = self._run(self._Registry())
+        assert added == set()
+
+    def test_only_the_deleted_entity_is_created_again(self):
+        """Status deleted, diagnostics still registered: only the status comes back."""
+        status = _build_unique_id("e1", _make_resource("Kustomization", "web", "apps"))
+        from fluxcd_k8s import sensor
+
+        ids = sensor._entity_unique_ids("e1", "Kustomization", "apps", "web")
+        registry = self._Registry(registered=ids - {status}, deleted=[status])
+        _, added = self._run(registry)
+        assert added == {status}
+
+    def test_deleted_diagnostic_alone_is_created_again(self):
+        from fluxcd_k8s import sensor
+
+        ids = sensor._entity_unique_ids("e1", "Kustomization", "apps", "web")
+        diag = sorted(ids - {_build_unique_id("e1", _make_resource("Kustomization", "web", "apps"))})[0]
+        _, added = self._run(self._Registry(registered=ids - {diag}, deleted=[diag]))
+        assert added == {diag}
+
+    def test_queued_entity_is_not_queued_twice(self):
+        """The deleted record stays until Home Assistant registers it: one copy only."""
+        status = _build_unique_id("e1", _make_resource("Kustomization", "web", "apps"))
+        _, runs = self._run(self._Registry(deleted=[status]), checks=3)
+        assert runs == [{status}, set(), set()]
+
+    def test_registered_then_deleted_again_comes_back(self):
+        """Once registered the wait ends; a second removal is seen again."""
+        status = _build_unique_id("e1", _make_resource("Kustomization", "web", "apps"))
+        pending: dict = {}
+
+        def between(n, registry):
+            if n == 0:  # Home Assistant registers the queued entities
+                registry.registered |= {u for u in pending}
+                registry.deleted_entities.clear()
+            elif n == 1:  # the user deletes the status entity again
+                registry.registered.discard(status)
+                registry.deleted_entities[("sensor", DOMAIN, status)] = object()
+
+        _, runs = self._run(
+            self._Registry(deleted=[status]), checks=3, pending=pending, between=between
+        )
+        assert runs == [{status}, set(), {status}]
+
+    def test_deleted_again_before_registry_seen_comes_back(self):
+        """Registered and deleted again between two checks: a new record, so re-add."""
+        status = _build_unique_id("e1", _make_resource("Kustomization", "web", "apps"))
+
+        def between(n, registry):
+            if n == 0:
+                registry.deleted_entities[("sensor", DOMAIN, status)] = object()
+
+        _, runs = self._run(self._Registry(deleted=[status]), checks=2, between=between)
+        assert runs == [{status}, {status}]
+
+
+class TestEnumStatus:
+    """The Status sensor is an enum sensor; its state values did not change."""
+
+    def _sensor(self, resource, data=None):
+        from types import SimpleNamespace
+
+        coordinator = SimpleNamespace(data=data if data is not None else {resource.kind: [resource]})
+        entry = SimpleNamespace(entry_id=ENTRY_ID)
+        return FluxCDResourceSensor(coordinator, entry, resource)
+
+    def test_enum_device_class_and_options(self):
+        from fluxcd_k8s import const
+
+        sensor = self._sensor(_make_resource("Kustomization", "web"))
+        assert sensor._attr_device_class == "enum"
+        assert sensor._attr_options == ["ready", "not_ready", "progressing", "suspended", "degraded"]
+        assert sensor._attr_translation_key == "status"
+        assert sensor._attr_name == "Status"  # entity names unchanged
+        states = {v for k, v in vars(const).items() if k.startswith("STATE_")}
+        assert states - set(sensor._attr_options) == {"unknown"}
+
+    def test_unknown_is_no_value(self):
+        res = _make_resource("Kustomization", "web")  # no conditions -> unknown
+        assert res.ready_status == "unknown"
+        assert self._sensor(res).native_value is None
+
+    def test_missing_resource_is_no_value(self):
+        res = _make_resource("Kustomization", "web")
+        assert self._sensor(res, data={}).native_value is None
+
+    def test_state_values_unchanged(self):
+        raw = {
+            "metadata": {"name": "web", "namespace": "default"},
+            "spec": {},
+            "status": {"conditions": [{"type": "Ready", "status": "False"}]},
+        }
+        res = parse_flux_resource(raw, "Kustomization")
+        assert self._sensor(res).native_value == "not_ready"
+
+    def test_translations_cover_every_option(self):
+        import json
+        from pathlib import Path
+
+        base = Path(__file__).parent.parent / "custom_components" / "fluxcd_k8s"
+        for name in ("strings.json", "translations/en.json"):
+            states = json.loads((base / name).read_text())["entity"]["sensor"]["status"]["state"]
+            assert set(states) == {"ready", "not_ready", "progressing", "suspended", "degraded"}
+
+
+class TestReadyChangedAt:
+    def test_alias_and_new_name_hold_the_same_value(self):
+        from types import SimpleNamespace
+
+        raw = {
+            "metadata": {"name": "web", "namespace": "default"},
+            "spec": {},
+            "status": {"conditions": [{"type": "Ready", "status": "True", "lastTransitionTime": "2026-12-20T09:00:00Z"}]},
+        }
+        res = parse_flux_resource(raw, "Kustomization")
+        sensor = FluxCDResourceSensor(
+            SimpleNamespace(data={"Kustomization": [res]}), SimpleNamespace(entry_id=ENTRY_ID), res
+        )
+        sensor.hass = None
+        attrs = sensor.extra_state_attributes
+        assert attrs["ready_changed_at"] == "2026-12-20T09:00:00Z"
+        assert attrs["reconcile_time"] == "2026-12-20T09:00:00Z"
